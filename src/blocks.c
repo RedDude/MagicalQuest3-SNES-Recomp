@@ -22,6 +22,7 @@
 #include <string.h>
 
 #include "common_rtl.h"
+#include "netstate.h"
 #include "cpu_state.h"
 #include "snes/interp_bridge.h"
 #include "snes/ppu.h"
@@ -33,11 +34,11 @@ typedef struct { int n; PpuExtraObject o[MAXS]; uint16_t px[MAXS][BIG * BIG]; } 
 
 static int (*s_wanted)(void);
 static int s_dbg;
-static uint16_t s_tiles[BLOCKS][WORDS];
+static SIM_STATE uint16_t s_tiles[BLOCKS][WORDS];
 static List s_list[2][MQ3_VIEWS];           /* [s_new]: being built */
-static int s_new;
-static struct { uint16_t obj, from, to; } s_seg[48];    /* stack pointer before and after its sprites */
-static int s_nseg, s_open;
+static SIM_STATE int s_new;
+static SIM_STATE struct { uint16_t obj, from, to; } s_seg[48];    /* stack pointer before and after its sprites */
+static SIM_STATE int s_nseg, s_open;
 
 static inline unsigned rd16(uint32_t a) { return g_ram[a] | g_ram[a + 1] << 8; }
 static inline void wr16(uint32_t a, unsigned v) { g_ram[a] = (uint8_t)v; g_ram[a + 1] = (uint8_t)(v >> 8); }
@@ -176,6 +177,50 @@ void Mq3BlocksReset(void)
     memset(s_tiles, 0, sizeof s_tiles);
     for (int i = 0; i < 2; i++) for (int v = 0; v < MQ3_VIEWS; v++) s_list[i][v].n = 0;
     s_nseg = s_open = 0;
+}
+
+/* Only the entries in use: the lists are large and nearly always empty. */
+size_t Mq3BlocksListsBound(void) { return 2 * MQ3_VIEWS * sizeof(List); }
+
+size_t Mq3BlocksListsSave(uint8_t *out)
+{
+    uint8_t *p = out;
+    for (int i = 0; i < 2 * MQ3_VIEWS; i++) {
+        const List *l = &s_list[i / MQ3_VIEWS][i % MQ3_VIEWS];
+        memcpy(p, &l->n, sizeof l->n); p += sizeof l->n;
+        for (int k = 0; k < l->n; k++) {
+            size_t px = (size_t)l->o[k].width * l->o[k].height * 2;
+            PpuExtraObject o;
+            memcpy(&o, &l->o[k], sizeof o);
+            o.pixels = NULL;            /* an address says nothing on another PC */
+            memcpy(p, &o, sizeof o); p += sizeof o;
+            memcpy(p, l->px[k], px); p += px;
+        }
+    }
+    return (size_t)(p - out);
+}
+
+int Mq3BlocksListsLoad(const uint8_t *in, size_t size)
+{
+    const uint8_t *p = in, *end = in + size;
+    for (int i = 0; i < 2 * MQ3_VIEWS; i++) {
+        List *l = &s_list[i / MQ3_VIEWS][i % MQ3_VIEWS];
+        int n;
+        l->n = 0;
+        if ((size_t)(end - p) < sizeof n) return 0;
+        memcpy(&n, p, sizeof n); p += sizeof n;
+        if (n < 0 || n > MAXS) return 0;
+        for (int k = 0; k < n; k++) {
+            if ((size_t)(end - p) < sizeof l->o[k]) return 0;
+            memcpy(&l->o[k], p, sizeof l->o[k]); p += sizeof l->o[k];
+            size_t px = (size_t)l->o[k].width * l->o[k].height * 2;
+            if (px > sizeof l->px[k] || (size_t)(end - p) < px) return 0;
+            memcpy(l->px[k], p, px); p += px;
+            l->o[k].pixels = l->px[k];
+        }
+        l->n = n;
+    }
+    return p == end;
 }
 
 /* The next step of its animation uploads all of its tiles. */

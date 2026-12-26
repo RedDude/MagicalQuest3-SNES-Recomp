@@ -32,6 +32,7 @@
 #include "common_rtl.h"
 #include "cpu_state.h"
 #include "mod_runtime.h"
+#include "netstate.h"
 #include "snes/interp_bridge.h"
 #include "snes/ppu.h"
 
@@ -118,7 +119,7 @@ static void on_fruit_counted(CpuState *c, uint32_t pc)
 
 /* Y, right-aligned at $7F:0000 + a cell, in place of the game's three digits.
  * The fourth goes over the cell to their left, which gets back what it had. */
-static uint16_t s_left[4];
+static SIM_STATE uint16_t s_left[4];
 static void on_print(CpuState *c, uint32_t pc)
 {
     static const struct { uint16_t pc, cell, next; } k[] = {

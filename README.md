@@ -30,6 +30,11 @@ beside the program and in the launcher; F1-F9 load a state, Shift+F1-F9 save one
   that scroll by themselves, and with one player.
 - When a player loses a life the picture goes to the other one, as in the original game.
 
+## Online (experimental)
+
+- Rollback netplay for two PCs, in a build of its own (`-DMQ3_NETPLAY=ON`). Each player sees their own whole picture,
+  not halves. How to build, start and what was checked: [docs/NETPLAY.md](docs/NETPLAY.md).
+
 ## Widescreen
 
 - It is the mod **Widescreen**, on by default. Make the window wide, or press Alt+Enter: the level is shown up to 46

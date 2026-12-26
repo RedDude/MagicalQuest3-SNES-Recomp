@@ -45,6 +45,7 @@ add_executable(MagicalQuest3SNESRecomp
     src/coop.c
     src/moves.c
     src/fill.c
+    src/netstate.c
     src/cheats.c
     src/debug_view.c
     src/translation.c
@@ -148,5 +149,10 @@ target_include_directories(MagicalQuest3SNESRecomp PRIVATE
     ${SNESRECOMP_ROOT}/host
     ${RECOMP_UI_ROOT}/src)
 
-# Netplay is not built into this target.
+# Netplay is experimental and off by default: -DMQ3_NETPLAY=ON links recomp-net
+# and the rollback session (SNES_NET_MODE=rollback; docs/NETPLAY.md).
+option(MQ3_NETPLAY "Experimental rollback netplay" OFF)
+if(MQ3_NETPLAY)
+    snesrecomp_enable_recomp_net(MagicalQuest3SNESRecomp)
+endif()
 # No multitap: two seats, one controller per port.

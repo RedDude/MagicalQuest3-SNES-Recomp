@@ -157,6 +157,7 @@ The head comment lists every place that changes the coins and the HUD's tiles. M
 | Variable | What |
 |---|---|
 | MQ3_SPLIT=0/1 | split screen off / on, whatever the mod switch says |
+| MQ3_SOLO=1/2 | the view an online match gives player 1 / 2, offline; more in NETPLAY.md |
 | MQ3_SPLIT_DBG=1 | prints open/close, and each frame whose tilemap or sprites are not what they should be |
 | MQ3_VTRACE=1 | prints uploads to VRAM below $6000: layer tiles below $4000, sprites above |
 | MQ3_COOP=0/1, MQ3_COOP_HUD=mirror/classic | shared coins off / on, player 1's HUD, whatever the mod's switches say |

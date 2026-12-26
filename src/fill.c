@@ -13,6 +13,7 @@
 #include "common_rtl.h"
 #include "cpu_state.h"
 #include "mod_runtime.h"
+#include "netstate.h"
 #include "snes/interp_bridge.h"
 #include "desktop/sdl_compat.h"
 
@@ -32,7 +33,7 @@ static int blank(const uint32_t *px, int n)
 
 void Mq3FillEndFrame(const uint8_t *field)
 {
-    if (!s_on || !field) return;
+    if (!s_on || !field || Mq3Replaying()) return;
     const uint32_t *px = (const uint32_t *)field;
     int dark = !(g_ram[0x66] & 0x0F) || (g_ram[0x66] & 0x80);
     if (s_age < 1000) s_age++;
@@ -43,6 +44,7 @@ void Mq3FillEndFrame(const uint8_t *field)
 }
 
 static int cut(void) { return s_on && s_level && !s_drawn; }
+int Mq3FillOn(void) { return s_on; }
 int Mq3FillTop(void) { return cut() ? TOP : 0; }
 int Mq3FillLines(void) { return cut() ? H - TOP - BOTTOM : H; }
 void Mq3FillReset(void) { s_level = s_drawn = 0; }

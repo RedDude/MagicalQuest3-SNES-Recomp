@@ -30,6 +30,7 @@
 #include "common_rtl.h"
 #include "cpu_state.h"
 #include "mod_runtime.h"
+#include "netstate.h"
 #include "snes/interp_bridge.h"
 
 #define SDL_MAIN_HANDLED 1
@@ -46,8 +47,8 @@ enum { FLAT_LIMIT = 0x0180, RUN_SPEED = 0x0240, ASK_FRAMES = 60 };
 
 static int s_run, s_suit, s_stick;
 static uint16_t s_hold;                         /* button of the costume change, 0 = the game's */
-static uint8_t s_running[2];                    /* this jump began with a run */
-static uint8_t s_ask[2], s_left[2];             /* costume asked for + 1, frames left */
+static SIM_STATE uint8_t s_running[2];                    /* this jump began with a run */
+static SIM_STATE uint8_t s_ask[2], s_left[2];             /* costume asked for + 1, frames left */
 static uint16_t s_stick_was[2];
 
 static uint16_t rd16(uint32_t a) { return (uint16_t)(g_ram[a] | g_ram[a + 1] << 8); }
@@ -110,7 +111,7 @@ static void suit_turn(int p, uint32_t r)
         { B_UP, 0, 1 }, { B_LEFT, 2, 2 }, { B_DOWN, 4, 4 }, { B_RIGHT, 6, 8 } };
     uint16_t button = s_hold ? s_hold : rd16(r + COSTUME), dir = 0;
     if (rd16(r + HELD) & button) dir = rd16(r + NEW) & B_DIRS;
-    if (s_stick) {
+    if (s_stick && !Mq3Netplay()) {     /* the stick is not sent to the other PC */
         uint16_t d = stick_dir(p);
         dir |= d & ~s_stick_was[p];
         s_stick_was[p] = d;

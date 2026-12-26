@@ -39,7 +39,10 @@
 #include "common_rtl.h"
 #include "blocks.h"
 #include "coop.h"
+#include "cpu_state.h"
 #include "fill.h"
+#include "moves.h"
+#include "netstate.h"
 #include "split.h"
 
 /* The task scheduler waits here for a task to become ready, over a third of
@@ -48,6 +51,8 @@ static void GameInitialize(void) { interp_bridge_set_idle_loop(0x80806A); }
 
 void GameRunOneFrame(void)
 {
+    if (Mq3Netplay()) g_fastrom_emu = 1;    /* config.ini FastROM: both PCs need the same speed */
+    Mq3SplitBeforeRun();
     snes_beam_frame_driver_run_frame();
 }
 
@@ -70,6 +75,7 @@ void GameSessionReset(void)
     Mq3SplitReset();
     Mq3CoopReset();
     Mq3FillReset();
+    Mq3MovesReset();
 }
 
 static void GameStateSaveExtra(struct SaveLoadInfo *sli)
@@ -105,4 +111,8 @@ const RtlGameInfo kGameInfo = {
     .state_save_extra = &GameStateSaveExtra,
     .state_load_extra = &GameStateLoadExtra,
     .on_state_loaded = &GameOnStateLoaded,
+    /* Rollback only, never in a save file: what the hooks remember. */
+    .exec_state_bound = &Mq3SimStateBound,
+    .exec_state_save = &Mq3SimStateSave,
+    .exec_state_load = &Mq3SimStateLoad,
 };

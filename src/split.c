@@ -36,6 +36,12 @@
  *    bars; they slide in and out.
  *  - With the split open each half is just wider: it still fits one 256 draw.
  *
+ * One view per player (online, src/netstate.h; docs/NETPLAY.md): no halves. The
+ * split is open whenever the room lets each player have a camera, near or far,
+ * so nothing has to join, and each PC draws the whole wide picture of its own
+ * player. Both PCs run everything for both cameras (the spawner and the sprite
+ * pass for the two ends of each, too) and only end_frame asks whose PC it is.
+ *
  * MQ3_SPLIT=0/1 and MQ3_WS=<pixels a side> override the mod switches,
  * MQ3_SPLIT_DBG=1 prints events. */
 #include "split.h"
@@ -52,6 +58,7 @@
 #include "coop.h"
 #include "cpu_state.h"
 #include "mod_runtime.h"
+#include "netstate.h"
 #include "regions.h"
 #include "snes/dma.h"
 #include "snes/interp_bridge.h"
@@ -107,22 +114,37 @@ static struct {
     uint8_t own2[RASTER_LEN];       /* some layers' places are added up in there */
 } S;
 
+/* One view per player: what camera 2 and the ends of both pictures need more.
+ * Not in S, whose layout is that of the save states. */
+static SIM_STATE struct {
+    uint8_t lim_ok, ends_ok;
+    int16_t lo, hi;             /* the room's limits for camera 2, eased */
+    int16_t min, max;           /* the same as its last run left them */
+    uint8_t spawn_end[2][SPAWN_LEN];
+    struct {
+        int16_t v, lo, hi;      /* camera 2's wide picture, as in Built */
+        uint8_t oam[4][OAM_LEN];        /* left and right end of camera 1's, of camera 2's */
+    } pend, shown;
+} N;
+
 static int s_on, s_split, s_dbg;
 static int s_m;                 /* wide picture: pixels added a side */
-static int s_level, s_age;      /* a level is on screen; frames since its loop ran */
-static int s_end;               /* extra pass for the left (0) or right (1) end */
-static int s_phase;             /* 1 camera 1, 2 camera 2; 3 sprites 2; 4 spawner 2; 5 parallax after a jump;
+static SIM_STATE int s_level, s_age;      /* a level is on screen; frames since its loop ran */
+static int s_end;               /* extra pass for the left (0) or right (1) end; 2, 3 = camera 2's */
+static SIM_STATE int s_phase;             /* 1 camera 1, 2 camera 2; 3 sprites 2; 4 spawner 2; 5 parallax after a jump;
                                  * 6 sprites and 7 spawner of the wide picture's ends */
 static uint8_t s_snap[0x20000];
-static uint8_t s_bb, s_mode, s_spawn1[SPAWN_LEN];
-static uint32_t s_view1[W * H], s_view2[W * H], s_view3[W * H], s_out[WMAX * H];
+static SIM_STATE uint8_t s_mode;
+static uint8_t s_bb, s_spawn1[SPAWN_LEN];
+static uint32_t s_view1[W * H], s_view2[W * H], s_view3[W * H], s_view4[W * H], s_out[WMAX * H];
 /* What an object put in the raster tables is from its turn, before the cameras
  * moved: then the cameras were this far apart. For the build now made, the one
  * waiting for the NMI and the one shown. */
-static struct { uint8_t on; int16_t d[2][2]; } s_wave[3];
-static int s_was_open;                  /* split since both players were last in one picture */
-static uint8_t s_raster0[RASTER_LEN];   /* before camera 1's run */
-static int s_views, s_hold, s_near;
+static SIM_STATE struct { uint8_t on; int16_t d[2][2]; } s_wave[3];
+static SIM_STATE int s_was_open;                  /* split since both players were last in one picture */
+static SIM_STATE uint8_t s_raster0[RASTER_LEN];   /* before camera 1's run */
+static SIM_STATE int s_hold;
+static int s_views, s_near;
 
 static inline uint16_t rd16(uint32_t a) { return (uint16_t)(g_ram[a] | g_ram[a + 1] << 8); }
 static inline void wr16(uint32_t a, int v) { g_ram[a] = (uint8_t)v; g_ram[a + 1] = (uint8_t)(v >> 8); }
@@ -133,39 +155,47 @@ static inline int clampi(int v, int lo, int hi) { return v < lo ? lo : v > hi ? 
 static inline int wide(void) { return W + 2 * s_m; }
 static inline int half(void) { return W / 2 + s_m; }
 
-static int view_left(int c);
+static int solo(void) { return s_split && Mq3Solo(); }
+static int view_left(int k, int c);
 
 /* The limits move at once when a boss locks the camera; the bars slide in from
  * the edges of the picture. (From the old limits, which can be a whole room
  * away, they would come in seconds after the fight has begun.) */
-static void ease_limits(void)
+static void ease(int k, int c, int lo, int hi)
 {
-    int c = rd16(CAMX), lo = rd16(BMINX), hi = rd16(BMAXX) + W;
+    int16_t *l = k ? &N.lo : &S.lo, *h = k ? &N.hi : &S.hi;
+    uint8_t *ok = k ? &N.lim_ok : &S.lim_ok;
+    hi += W;
     if (hi < lo + W || hi - lo > 0x2000) { lo = c; hi = c + W; }
-    if (!S.lim_ok) { S.lo = (int16_t)lo; S.hi = (int16_t)hi; S.lim_ok = 1; }
-    int v = view_left(c), e = v + wide();
-    if (lo > S.lo && v > S.lo) S.lo = (int16_t)(v < lo ? v : lo);
-    if (hi < S.hi && e < S.hi) S.hi = (int16_t)(e > hi ? e : hi);
-    S.lo = (int16_t)(S.lo + clampi(lo - S.lo, -LIM_STEP, LIM_STEP));
-    S.hi = (int16_t)(S.hi + clampi(hi - S.hi, -LIM_STEP, LIM_STEP));
-    if (S.lo > c) S.lo = (int16_t)c;
-    if (S.hi < c + W) S.hi = (int16_t)(c + W);
+    if (!*ok) { *l = (int16_t)lo; *h = (int16_t)hi; *ok = 1; }
+    int v = view_left(k, c), e = v + wide();
+    if (lo > *l && v > *l) *l = (int16_t)(v < lo ? v : lo);
+    if (hi < *h && e < *h) *h = (int16_t)(e > hi ? e : hi);
+    *l = (int16_t)(*l + clampi(lo - *l, -LIM_STEP, LIM_STEP));
+    *h = (int16_t)(*h + clampi(hi - *h, -LIM_STEP, LIM_STEP));
+    if (*l > c) *l = (int16_t)c;
+    if (*h < c + W) *h = (int16_t)(c + W);
 }
+static void ease_limits(void) { ease(0, rd16(CAMX), rd16(BMINX), rd16(BMAXX)); }
 
-/* Left edge of the wide picture for the game's camera at c. */
-static int view_left(int c)
+/* Camera k (0 = the game's, 1 = camera 2) has a wide picture of its own. */
+static int is_wide(int k) { return s_m && (k ? N.lim_ok : S.lim_ok) && (!S.open || solo()); }
+
+/* Left edge of the wide picture for camera k at c. */
+static int view_left(int k, int c)
 {
-    if (!s_m || S.open || !S.lim_ok) return c - s_m;
-    if (S.hi - S.lo <= wide()) return S.lo - (wide() - (S.hi - S.lo)) / 2;
-    return clampi(c - s_m, S.lo, S.hi - wide());
+    if (!is_wide(k)) return c - s_m;
+    int lo = k ? N.lo : S.lo, hi = k ? N.hi : S.hi;
+    if (hi - lo <= wide()) return lo - (wide() - (hi - lo)) / 2;
+    return clampi(c - s_m, lo, hi - wide());
 }
 
 /* How far the wide picture goes past the game's: left (a) and right (b). */
-static void view_ends(int c, int *a, int *b)
+static void view_ends(int k, int c, int *a, int *b)
 {
     *a = *b = 0;
-    if (!s_m || S.open || !S.lim_ok) return;
-    *a = clampi(c - view_left(c), 0, 2 * s_m);
+    if (!is_wide(k)) return;
+    *a = clampi(c - view_left(k, c), 0, 2 * s_m);
     *b = 2 * s_m - *a;
 }
 
@@ -294,7 +324,7 @@ static void fill_tilemap(int bg, uint32_t pages, int cx, int cy)
     s_extend = 0;
 }
 
-static int s_bg2map;
+static SIM_STATE int s_bg2map;
 
 /* The game adds one column or row as the camera crosses a block; after a
  * camera jump the whole map is put in place, and the streamer told so. */
@@ -409,7 +439,12 @@ static void on_camera(CpuState *c, uint32_t pc)
     int can = s_split && mode == 6 && player_ok(P1) && player_ok(P2) && !g_ram[0xBB] && !(g_ram[0x96] & 0x80);   /* $BB: the room moves the camera */
     if (S.open && (!can || S.zone != g_ram[0x8E])) {
         /* one of them left: the picture stays with the other */
-        if (mode == 4) { sel(1); memcpy(g_ram + SPAWN, S.spawn2, SPAWN_LEN); }
+        if (mode == 4) {
+            sel(1);
+            memcpy(g_ram + SPAWN, S.spawn2, SPAWN_LEN);
+            if (solo() && N.lim_ok) { S.lo = N.lo; S.hi = N.hi; }
+            if (solo() && N.ends_ok) memcpy(S.spawn_end, N.spawn_end, sizeof S.spawn_end);
+        }
         S.sel = 0;
         close_to(rd16(CAMX), rd16(CAMY), mode == 4 ? "follow P2" : mode == 2 ? "follow P1" : "one player");
         wr16(0x1DD0, rd16(CAMX)); wr16(0x1DD2, rd16(CAMY));
@@ -443,14 +478,19 @@ static void on_camera(CpuState *c, uint32_t pc)
         /* a boss fight stays on one picture: its far layer is the boss */
         /* at the end of a room dx stays small, and the game lets them go no further */
         int far = s_m && abs(rd16(P2 + 5) - rd16(P1 + 5)) >= OPEN_FAR && rd16(BMAXX) - rd16(BMINX) >= 2 * s_m && rd16(BMAXX) < 0x2000;
-        if ((dx >= half() + OPEN_MORE || dy >= OPEN_Y || far) && bg2_is_map(rd16(BG2X), rd16(BG2Y))) {
+        int parted = dx >= half() + OPEN_MORE || dy >= OPEN_Y || far;
+        if (solo()) parted = !locked_x() && !g_ram[LIM_KEEP];   /* a camera each wherever the room allows it */
+        if (parted && bg2_is_map(rd16(BG2X), rd16(BG2Y))) {
             memcpy(S.other, g_ram + CAMX, CAM_LEN);
             memcpy(S.spawn2, g_ram + SPAWN, SPAWN_LEN);
             memset(S.own2, 0, sizeof S.own2);
             memcpy(S.raster2, g_ram + RASTER, RASTER_LEN);
             S.right_is_p2 = (uint8_t)r2;
             S.zone = g_ram[0x8E];
-            set_open(1, dx >= half() + OPEN_MORE ? "x" : far ? "far" : "y");
+            N.lim_ok = S.lim_ok; N.lo = S.lo; N.hi = S.hi;
+            N.min = (int16_t)rd16(BMINX); N.max = (int16_t)rd16(BMAXX);
+            N.ends_ok = 0;
+            set_open(1, solo() ? "a view each" : dx >= half() + OPEN_MORE ? "x" : far ? "far" : "y");
         }
     }
     if (!S.open) return;
@@ -470,7 +510,7 @@ static void on_camera(CpuState *c, uint32_t pc)
 static void on_camera_step(CpuState *c, uint32_t pc)
 {
     (void)c; (void)pc;
-    if (s_phase != 2) return;
+    if (s_phase != 2 || solo()) return;     /* two whole views never join */
     uint32_t l = S.right_is_p2 ? P1 : P2, r = S.right_is_p2 ? P2 : P1;
     const uint8_t *ml = l == P1 ? s_snap : g_ram, *mr = r == P1 ? s_snap : g_ram;      /* s_snap: camera 1's run */
     s_near = half_x_in(mr, r) - half_x_in(ml, l) <= half() && abs(rd16(P2 + 5) - rd16(P1 + 5)) <= CLOSE_FAR
@@ -510,6 +550,7 @@ static void on_camera_done(CpuState *c, uint32_t pc)
     s_phase = 0;
     memcpy(S.other, g_ram + CAMX, CAM_LEN);
     memcpy(S.raster2, g_ram + RASTER, RASTER_LEN);
+    N.min = (int16_t)rd16(BMINX); N.max = (int16_t)rd16(BMAXX);
     memcpy(g_ram, s_snap, sizeof s_snap);
 
     /* near again, and at the same height: join them */
@@ -563,21 +604,25 @@ static void on_turn_dp(CpuState *c, uint32_t pc) {
 static void on_turn_x(CpuState *c, uint32_t pc) { (void)pc; sel_object(c->X); }
 
 /* ---- Spawner ------------------------------------------------------------- */
-static int s_sweep;
+static SIM_STATE int s_sweep;
 static int s_cam;               /* the game's camera during a pass for an end */
+
+static uint8_t *end_state(int k) { return k < 2 ? S.spawn_end[k] : N.spawn_end[k - 2]; }
 
 static void spawn_end(int k)
 {
     int a, b;
+    if (k >= 2) sel(1);
     s_cam = rd16(CAMX);
-    view_ends(s_cam, &a, &b);
-    if (!S.ends_ok) {
-        for (int i = 0; i < 2; i++) memcpy(S.spawn_end[i], g_ram + SPAWN, SPAWN_LEN);
-        S.ends_ok = 1;
+    view_ends(k >> 1, s_cam, &a, &b);
+    uint8_t *ok = k < 2 ? &S.ends_ok : &N.ends_ok;
+    if (!*ok) {
+        for (int i = 0; i < 2; i++) memcpy(end_state(k & 2 | i), k < 2 ? g_ram + SPAWN : S.spawn2, SPAWN_LEN);
+        *ok = 1;
     }
     memcpy(s_spawn1, g_ram + SPAWN, SPAWN_LEN);
-    memcpy(g_ram + SPAWN, S.spawn_end[k], SPAWN_LEN);
-    wr16(CAMX, k ? s_cam + b : s_cam - a);
+    memcpy(g_ram + SPAWN, end_state(k), SPAWN_LEN);
+    wr16(CAMX, k & 1 ? s_cam + b : s_cam - a);
     s_end = k;
     s_phase = 7;
     fp_begin();
@@ -590,7 +635,7 @@ static void on_spawn_edge(CpuState *c, uint32_t pc)
 {
     int a, b, now = rd16(CAMX), cam = s_phase == 7 ? s_cam : now;
     if (s_sweep) return;        /* the room's first spawn: the sweep brings them in */
-    view_ends(cam, &a, &b);
+    view_ends(S.sel, cam, &a, &b);
     if (!(a | b)) return;
     int v = (int16_t)c->A + ((pc & 0xFFFF) == 0xF4EC ? now - (cam + b) : now - (cam - a));
     c->A = (uint16_t)(v < 0 ? 0 : v);
@@ -601,7 +646,7 @@ static void on_spawn_edge(CpuState *c, uint32_t pc)
 static void on_far_away(CpuState *c, uint32_t pc)
 {
     int a, b;
-    view_ends(rd16(CAMX), &a, &b);
+    view_ends(S.sel, rd16(CAMX), &a, &b);
     if (!(a | b)) return;
     int range = (pc & 0xFFFF) == 0xF77A ? 0x1A0 : g_rom[0x09B745 + c->X] | g_rom[0x09B746 + c->X] << 8;
     c->A = (uint16_t)(c->A + b) < range + a + b ? 0 : 0xFFFF;
@@ -625,15 +670,17 @@ static void on_spawned(CpuState *c, uint32_t pc)
         memcpy(S.spawn2, g_ram + SPAWN, SPAWN_LEN);
         memcpy(g_ram + SPAWN, s_spawn1, SPAWN_LEN);
         sel(0);
+        if (is_wide(0)) spawn_end(0);
         return;
     }
     if (s_phase == 7) {
         fp_end();
         s_phase = 0;
-        memcpy(S.spawn_end[s_end], g_ram + SPAWN, SPAWN_LEN);
+        memcpy(end_state(s_end), g_ram + SPAWN, SPAWN_LEN);
         memcpy(g_ram + SPAWN, s_spawn1, SPAWN_LEN);
         wr16(CAMX, s_cam);
-        if (s_end == 0) spawn_end(1);
+        sel(0);
+        if (s_end < (S.open ? 3 : 1)) spawn_end(s_end + 1);
         return;
     }
     if (s_phase) return;
@@ -682,9 +729,10 @@ static void merge_seen(const uint8_t *v2, int ends)
 static void sprites_end(int k)
 {
     int a, b;
-    view_ends(rd16(CAMX), &a, &b);
-    int d = k ? b : -a;
     memcpy(s_snap, g_ram, sizeof s_snap);
+    if (k >= 2) memcpy(g_ram + CAMX, S.other, CAM_LEN);
+    view_ends(k >> 1, rd16(CAMX), &a, &b);
+    int d = k & 1 ? b : -a;
     wr16(CAMX, rd16(CAMX) + d);
     for (uint32_t o = P1; o < 0x1A40; o += o < 0x600 ? 0x100 : o < 0x1900 ? 0x80 : 0x20)
         if (g_ram[o] && on_glass(g_ram + o)) wr16(o + 5, rd16(o + 5) - d);
@@ -692,6 +740,14 @@ static void sprites_end(int k)
     s_phase = 6;
     fp_begin();
     interp_bridge_pre_opcode_redirect(0x80BD8F);
+}
+
+static void show_built(void)
+{
+    S.shown = S.pend;
+    N.shown = N.pend;
+    s_wave[2] = s_wave[1];
+    Mq3BlocksShown();
 }
 
 static void on_loop_top(CpuState *c, uint32_t pc) { (void)c; (void)pc; s_age = s_sweep = 0; }
@@ -705,10 +761,10 @@ static void on_built(CpuState *c, uint32_t pc)
         s_phase = 0;
         memcpy(v2, g_ram, sizeof v2);
         memcpy(g_ram, s_snap, sizeof s_snap);
-        Mq3BlocksBuilt(s_end ? MQ3_VIEW_B : MQ3_VIEW_A, v2 + OAMBUF);
-        memcpy(s_end ? S.pend.oam2 : S.pend.oam1, v2 + OAMBUF, OAM_LEN);
+        Mq3BlocksBuilt(S.open ? MQ3_VIEW_ENDS + s_end : s_end ? MQ3_VIEW_B : MQ3_VIEW_A, v2 + OAMBUF);
+        memcpy(S.open ? N.pend.oam[s_end] : s_end ? S.pend.oam2 : S.pend.oam1, v2 + OAMBUF, OAM_LEN);
         merge_seen(v2, 1);
-        if (s_end == 0) sprites_end(1);
+        if (s_end < (S.open ? 3 : 1)) sprites_end(s_end + 1);
         return;
     }
     if (s_phase == 3) {
@@ -720,10 +776,11 @@ static void on_built(CpuState *c, uint32_t pc)
         Mq3BlocksBuilt(MQ3_VIEW_B, v2 + OAMBUF);
         memcpy(S.pend.oam2, v2 + OAMBUF, OAM_LEN);
         merge_seen(v2, 0);
+        if (is_wide(0)) sprites_end(0);
         return;
     }
     if (s_phase) return;
-    if (S.pend.valid) { S.shown = S.pend; s_wave[2] = s_wave[1]; Mq3BlocksShown(); }    /* the NMI took it: $68 was 0 */
+    if (S.pend.valid) show_built();     /* the NMI took it: $68 was 0 */
     Mq3BlocksUploads();
     Mq3BlocksBuilt(MQ3_VIEW_GAME, g_ram + OAMBUF);
     S.pend.valid = 1;
@@ -735,10 +792,15 @@ static void on_built(CpuState *c, uint32_t pc)
     s_level = 1;
     ease_limits();
     S.pend.m = (uint8_t)s_m;
-    S.pend.v = (int16_t)view_left(rd16(CAMX));
+    S.pend.v = (int16_t)view_left(0, rd16(CAMX));
     S.pend.lo = S.lo; S.pend.hi = S.hi;
     if (!S.open) { if (s_m) sprites_end(0); return; }
     S.pend.right_is_p2 = S.right_is_p2;
+    if (solo()) {
+        ease(1, b16(S.other), (uint16_t)N.min, (uint16_t)N.max);
+        N.pend.v = (int16_t)view_left(1, b16(S.other));
+        N.pend.lo = N.lo; N.pend.hi = N.hi;
+    }
     for (int i = 0; i < RASTER_LEN; i++) S.pend.raster2[i] = S.own2[i] ? S.raster2[i] : g_ram[RASTER + i];
     grab_cam(S.pend.cam[1], S.other);
     S.pend.sx[0] = (int16_t)(rd16(P1 + 5) - S.pend.cam[0][0]);
@@ -777,7 +839,7 @@ static void on_block_queue(CpuState *c, uint32_t pc)
 static void on_first_room(CpuState *c, uint32_t pc)
 {
     (void)c; (void)pc;
-    static int done;
+    static SIM_STATE int done;
     if (done++) return;
     g_ram[0x8E] = g_ram[0xBC] = (uint8_t)atoi(getenv("MQ3_ROOM"));
 }
@@ -791,21 +853,26 @@ static int s_d[3][2];                        /* BG1, BG2, BG3: moved by this */
 typedef struct { uint16_t h[3], v[3]; uint8_t w[4]; } LineRegs;
 static LineRegs s_line1[H + 1];              /* camera 1's */
 
+static int s_side;                           /* the whole picture moved sideways by this */
+
 static uint8_t win_edge(int x, int d, int end) { return (uint8_t)(x == end ? end : clampi(x - d, 0, 255)); }
 
-static void shift_line(LineRegs *o, int line, int windows)
+static void shift_line(LineRegs *o, int line, int shift)
 {
     for (int b = 0; b < 3; b++) {
         o->h[b] = g_ppu->hScroll[b]; o->v[b] = g_ppu->vScroll[b];
         if (b == 2 && line <= HUD_H) continue;
         /* a scroll from the raster tables that is already the other camera's stays */
-        if (windows || o->h[b] == s_line1[line].h[b]) g_ppu->hScroll[b] = (uint16_t)((o->h[b] + s_d[b][0]) & 0x3FF);
-        if (windows || o->v[b] == s_line1[line].v[b]) g_ppu->vScroll[b] = (uint16_t)((o->v[b] + s_d[b][1]) & 0x3FF);
+        int h = shift & 2 ? s_side : 0, v = 0;
+        if (shift & 1 && o->h[b] == s_line1[line].h[b]) h += s_d[b][0];
+        if (shift & 1 && o->v[b] == s_line1[line].v[b]) v = s_d[b][1];
+        g_ppu->hScroll[b] = (uint16_t)((o->h[b] + h) & 0x3FF);
+        g_ppu->vScroll[b] = (uint16_t)((o->v[b] + v) & 0x3FF);
     }
     uint8_t *w[4] = { &g_ppu->window1left, &g_ppu->window1right, &g_ppu->window2left, &g_ppu->window2right };
     for (int i = 0; i < 4; i++) o->w[i] = *w[i];
-    if (!windows) return;
-    int d = s_d[0][0];
+    if (!(shift & 2)) return;
+    int d = s_side;
     for (int i = 0; i < 4; i += 2) {
         int l = o->w[i], r = o->w[i + 1];
         if (l > r) continue;
@@ -823,7 +890,7 @@ static void unshift_line(const LineRegs *o)
 
 /* The field drawn again, BG3 (the HUD) left out on its lines. shift: 0 as it was
  * (only `lines` of it, but the registers of all are kept), 1 another camera,
- * 2 the same picture moved sideways (windows go along). */
+ * 2 the same picture moved sideways (windows go along), 3 both. */
 static void render(uint32_t *buf, int lines, int shift)
 {
     uint8_t flags = g_ppu->renderFlags;
@@ -837,7 +904,7 @@ static void render(uint32_t *buf, int lines, int shift)
         ppu_rasterApplyLine(g_ppu, line - 1);
         if (ppu_rasterTakeHdmaen(&en)) dma_startDma(g_snes->dma, en, true);
         LineRegs regs;
-        if (shift) shift_line(&regs, line, shift == 2);
+        if (shift) shift_line(&regs, line, shift);
         else for (int b = 0; b < 3; b++) { s_line1[line].h[b] = g_ppu->hScroll[b]; s_line1[line].v[b] = g_ppu->vScroll[b]; }
         g_snes_ppu_dbg_layer_mask = line <= HUD_H ? (uint8_t)(s_mask & ~4) : s_mask;
         if (line <= lines) ppu_runLine(g_ppu, line);
@@ -882,21 +949,23 @@ static void compose(const uint32_t *f)
     }
 }
 
-/* One picture with its two ends: s_view2 is the left one, s_view3 the right. */
-static void compose_wide(const uint32_t *f, int a, int b)
+/* One picture with its two ends: s_view2 is the left one, s_view3 the right.
+ * mid: the picture between them, NULL = the game's own; v, lo, hi as in Built. */
+static void compose_wide(const uint32_t *f, const uint32_t *mid, int a, int b, int v, int lo, int hi)
 {
-    const Built *t = &S.shown;
-    const int w = wide(), x0 = clampi(t->lo - t->v, 0, w), x1 = clampi(t->hi - t->v, 0, w);
+    const int w = wide(), x0 = clampi(lo - v, 0, w), x1 = clampi(hi - v, 0, w);
     for (int y = 0; y < H; y++) {
         uint32_t *o = s_out + y * w;
         memcpy(o, s_view2 + y * W, a * 4);
-        memcpy(o + a, (y < HUD_H ? s_view1 : f) + y * W, W * 4);
+        memcpy(o + a, (mid ? mid : y < HUD_H ? s_view1 : f) + y * W, W * 4);
         memcpy(o + a + W, s_view3 + y * W + W - b, b * 4);
         for (int x = 0; x < x0; x++) o[x] = 0xFF000000u;
         for (int x = x1; x < w; x++) o[x] = 0xFF000000u;
         put_hud(o, f, y);
     }
 }
+
+static Mq3Pane s_pane;                      /* the camera of a picture that is not divided */
 
 static void draw_wide(const uint8_t *field, const Ppu *save, const uint8_t *dsave)
 {
@@ -906,20 +975,74 @@ static void draw_wide(const uint8_t *field, const Ppu *save, const uint8_t *dsav
     for (int k = 0; k < 2; k++) {
         int d = k ? z : -a;
         if (!d) continue;
-        for (int i = 0; i < 3; i++) { s_d[i][0] = d; s_d[i][1] = 0; }
+        s_side = d;
         fill_tilemap(0, 0x3B00, b->v, b->cam[0][1]);
         if (map2) fill_tilemap(1, 0x3E00, b->cam[0][2] - a, b->cam[0][3]);
         Mq3RegionsTiles(b->cam[0][0] + d, b->cam[0][1]);
         Mq3RegionsColours(b->cam[0][0] + d, b->cam[0][0]);
-        load_oam(k ? b->oam2 : b->oam1);
-        Mq3BlocksUse(k ? MQ3_VIEW_B : MQ3_VIEW_A);
+        load_oam(b->split ? N.shown.oam[k] : k ? b->oam2 : b->oam1);
+        Mq3BlocksUse(b->split ? MQ3_VIEW_ENDS + k : k ? MQ3_VIEW_B : MQ3_VIEW_A);
         if (k) ppu_setRenderClip(W - z, W); else ppu_setRenderClip(0, a);
         render(k ? s_view3 : s_view2, H, 2);
         ppu_setRenderClip(0, W);
         memcpy(g_ppu, save, sizeof *save);
         memcpy(g_snes->dma, dsave, sizeof(Dma));
     }
-    compose_wide((const uint32_t *)field, a, z);
+    compose_wide((const uint32_t *)field, NULL, a, z, b->v, b->lo, b->hi);
+    s_pane = (Mq3Pane){ 0, wide(), b->cam[0][0] - b->v, b->cam[0][0], b->cam[0][1] };
+    s_views = 3;
+}
+
+/* s_d: how far camera 2's layers are from camera 1's. */
+static void camera2_distance(const Built *b)
+{
+    s_d[2][0] = s_d[2][1] = 0;
+    for (int i = 0; i < 2; i++) {
+        s_d[i][0] = b->cam[1][i * 2] - b->cam[0][i * 2];
+        s_d[i][1] = b->cam[1][i * 2 + 1] - b->cam[0][i * 2 + 1];
+        /* a layer in waves has lines that are not at the camera's place */
+        for (int k = 0, l = HUD_H + 1; s_wave[2].on && l <= H; l++)
+            if (((s_line1[l].h[i] - b->cam[0][i * 2]) & 0x3FF) && ++k == 16) { s_d[i][0] = s_wave[2].d[i][0]; break; }
+    }
+}
+
+/* What camera 2's run made different in the raster tables (a water line,
+ * layers at their own speed) is camera 2's; the rest is common to both. */
+static void raster_camera2(const Built *b, int on)
+{
+    static uint8_t keep[RASTER_LEN];
+    if (!on) { memcpy(g_ram + RASTER, keep, RASTER_LEN); return; }
+    memcpy(keep, g_ram + RASTER, RASTER_LEN);
+    for (int i = 0; i < RASTER_LEN; i++) if (S.own2[i]) g_ram[RASTER + i] = b->raster2[i];
+}
+
+/* Camera 2's whole wide picture: the part a console would show, then its ends. */
+static void draw_second(const uint8_t *field, const Ppu *save, const uint8_t *dsave)
+{
+    const Built *b = &S.shown;
+    const int x = b->cam[1][0], y = b->cam[1][1], v = s_m ? N.shown.v : x;
+    const int a = clampi(x - v, 0, 2 * s_m), z = 2 * s_m - a;
+    camera2_distance(b);
+    raster_camera2(b, 1);
+    for (int i = 0; i < 3; i++) {
+        int d = i == 0 ? 0 : i == 1 ? -a : z;
+        if (i && !d) continue;
+        Mq3RegionsTiles(x + d, y);
+        Mq3RegionsColours(x + d, b->cam[0][0]);
+        fill_tilemap(0, 0x3B00, i ? v : x, y);
+        if (s_bg2map) fill_tilemap(1, 0x3E00, b->cam[1][2] - (i ? a : 0), b->cam[1][3]);
+        load_oam(i ? N.shown.oam[1 + i] : b->oam2);
+        Mq3BlocksUse(i ? MQ3_VIEW_ENDS + 1 + i : MQ3_VIEW_B);
+        if (i) ppu_setRenderClip(i == 1 ? 0 : W - z, i == 1 ? a : W);
+        s_side = d;
+        render(i == 0 ? s_view4 : i == 1 ? s_view2 : s_view3, H, i ? 3 : 1);
+        ppu_setRenderClip(0, W);
+        memcpy(g_ppu, save, sizeof *save);
+        memcpy(g_snes->dma, dsave, sizeof(Dma));
+    }
+    raster_camera2(b, 0);
+    compose_wide((const uint32_t *)field, s_view4, a, z, v, s_m ? N.shown.lo : x, s_m ? N.shown.hi : x + W);
+    s_pane = (Mq3Pane){ 0, wide(), x - v, x, y };
     s_views = 3;
 }
 
@@ -936,7 +1059,7 @@ static void centre(uint8_t *dst, size_t pitch, const uint8_t *field, int fw, int
 /* The NMI took the frame that was built: it is the one drawn now. */
 static void take_built(void)
 {
-    if (S.pend.valid && !g_ram[0x68]) { S.shown = S.pend; s_wave[2] = s_wave[1]; S.pend.valid = 0; Mq3BlocksShown(); }
+    if (S.pend.valid && !g_ram[0x68]) { show_built(); S.pend.valid = 0; }
 }
 
 void Mq3SplitBeginField(void)
@@ -968,6 +1091,8 @@ static void end_frame(const uint8_t *field)
         s_views = 0;
         return;
     }
+    if (S.shown.split) s_bg2map = bg2_is_map(S.shown.cam[0][2], S.shown.cam[0][3]);     /* refill_now asks too */
+    if (Mq3Replaying()) return;         /* below is only the picture */
 
     static Ppu save;
     static uint8_t dsave[sizeof(Dma)];
@@ -981,21 +1106,14 @@ static void end_frame(const uint8_t *field)
     memcpy(g_ppu, &save, sizeof save);
     memcpy(g_snes->dma, dsave, sizeof dsave);
 
-    if (!S.shown.split) { draw_wide(field, &save, dsave); return; }
+    if (!S.shown.split || (solo() && !Mq3SoloPlayer())) { draw_wide(field, &save, dsave); return; }
+    if (solo()) { draw_second(field, &save, dsave); return; }
 
     const Built *b = &S.shown;
-    s_d[2][0] = s_d[2][1] = 0;
-    for (int i = 0; i < 2; i++) {
-        s_d[i][0] = b->cam[1][i * 2] - b->cam[0][i * 2];
-        s_d[i][1] = b->cam[1][i * 2 + 1] - b->cam[0][i * 2 + 1];
-        /* a layer in waves has lines that are not at the camera's place */
-        for (int k = 0, l = HUD_H + 1; s_wave[2].on && l <= H; l++)
-            if (((s_line1[l].h[i] - b->cam[0][i * 2]) & 0x3FF) && ++k == 16) { s_d[i][0] = s_wave[2].d[i][0]; break; }
-    }
+    camera2_distance(b);
     Mq3RegionsTiles(b->cam[1][0], b->cam[1][1]);
     Mq3RegionsColours(b->cam[1][0], b->cam[0][0]);
     fill_tilemap(0, 0x3B00, b->cam[1][0], b->cam[1][1]);
-    s_bg2map = bg2_is_map(b->cam[0][2], b->cam[0][3]);
     if (s_bg2map) fill_tilemap(1, 0x3E00, b->cam[1][2], b->cam[1][3]);
     if (s_dbg) {
         static uint16_t was[0x100]; static int n;
@@ -1005,15 +1123,11 @@ static void end_frame(const uint8_t *field)
     }
     load_oam(b->oam2);
     Mq3BlocksUse(MQ3_VIEW_B);
-    /* what camera 2's run made different in the raster tables (a water line,
-     * layers at their own speed) is camera 2's; the rest is common to both */
-    static uint8_t keep[RASTER_LEN];
-    memcpy(keep, g_ram + RASTER, RASTER_LEN);
-    for (int i = 0; i < RASTER_LEN; i++) if (S.own2[i]) g_ram[RASTER + i] = b->raster2[i];
+    raster_camera2(b, 1);
     ppu_setRenderClip(pane_off(b, 1), pane_off(b, 1) + half());
     render(s_view2, H, 1);
     ppu_setRenderClip(0, W);
-    memcpy(g_ram + RASTER, keep, RASTER_LEN);
+    raster_camera2(b, 0);
     memcpy(g_ppu, &save, sizeof save);
     memcpy(g_snes->dma, dsave, sizeof dsave);
     compose((const uint32_t *)field);
@@ -1063,7 +1177,7 @@ int Mq3SplitPanes(Mq3Pane pane[2])
 {
     const Built *b = &S.shown;
     if (s_views == 3) {
-        pane[0] = (Mq3Pane){ 0, wide(), b->cam[0][0] - b->v, b->cam[0][0], b->cam[0][1] };
+        pane[0] = s_pane;
         return 1;
     }
     if (s_views != 1) return 0;
@@ -1085,6 +1199,7 @@ void Mq3PrepareFrame(int drawable_w, int drawable_h, int *fw, int *fh)
     }
     int m = 0;
     if (force >= 0) m = force;
+    else if (Mq3Netplay()) m = !on ? 0 : Mq3FillOn() ? 34 : 46;     /* 16:9 for both: enemies depend on it */
     else if (on && drawable_w > 0 && drawable_h > 0) m = (int)(((double)Mq3FillLines() * drawable_w / drawable_h * 7 / 8 - W) / 2);
     if (m < 8 || !s_on) m = 0;
     s_m = (m > M_MAX ? M_MAX : m) & ~1;
@@ -1093,7 +1208,7 @@ void Mq3PrepareFrame(int drawable_w, int drawable_h, int *fw, int *fh)
 }
 
 /* ---- Set-up -------------------------------------------------------------- */
-void Mq3SplitReset(void) { memset(&S, 0, sizeof S); Mq3BlocksReset(); s_phase = s_views = s_hold = s_level = s_was_open = 0; memset(s_wave, 0, sizeof s_wave); }
+void Mq3SplitReset(void) { memset(&S, 0, sizeof S); memset(&N, 0, sizeof N); Mq3BlocksReset(); s_bg2map = s_sweep = s_age = s_phase = s_views = s_hold = s_level = s_was_open = 0; memset(s_wave, 0, sizeof s_wave); }
 
 /* Always BLOB_LEN bytes in a save state, so a later version can still read it;
  * SAVE_VERSION changes with the layout of S (another version = split closed). */
@@ -1114,7 +1229,17 @@ void Mq3SplitSaveLoad(struct SaveLoadInfo *sli)
     if (S.magic != SAVE_VERSION) memset(&S, 0, sizeof S);
 }
 
-void Mq3SplitStateLoaded(void) { s_phase = s_views = s_hold = 0; Mq3ViewReset(); if (s_on) Mq3BlocksStateLoaded(); }
+/* A save file has not the tiles of src/blocks.c, and asking the game for them
+ * writes to its RAM. A rollback has them (netstate.c), and its RAM must stay as
+ * it is; it says so in Mq3SplitRewound, before a frame runs. */
+static int s_loaded;
+void Mq3SplitStateLoaded(void) { s_phase = s_views = s_hold = 0; Mq3ViewReset(); s_loaded = 1; }
+void Mq3SplitRewound(void) { s_loaded = 0; }
+void Mq3SplitBeforeRun(void)
+{
+    if (s_loaded && s_on) { Mq3BlocksStateLoaded(); memset(&N, 0, sizeof N); }
+    s_loaded = 0;
+}
 
 static int more_blocks(void) { return S.open || s_m; }
 

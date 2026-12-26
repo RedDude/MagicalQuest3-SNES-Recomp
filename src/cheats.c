@@ -18,6 +18,8 @@
  * the room number $8E/$BC is put in on that way ($80:BEF5), before the map and
  * the stage card, which the game shows for the first room of a stage.
  *
+ * Online there is no menu, only the frame counter (N).
+ *
  * Dev aids: MQ3_CHEATS=<hex flags>, MQ3_CHEATS_MENU=<frame> opens the panel,
  * MQ3_CHEATS_WARP=<frame>:<room>, MQ3_CHEATS_KEYS=<frame>:<key>,... presses
  * keys (SDL names), MQ3_FRAMES=1 shows the frame counter. */
@@ -30,6 +32,7 @@
 
 #include "common_rtl.h"
 #include "cpu_state.h"
+#include "netstate.h"
 #include "snes/interp_bridge.h"
 #include "snes_overlay_draw.h"
 
@@ -202,6 +205,16 @@ static void on_room(CpuState *c, uint32_t pc)
 void Mq3CheatsBeforeFrame(void)
 {
     static unsigned frame;
+    Mq3BotFrame();
+    if (Mq3Netplay()) {                 /* only the frame counter: the rest would change this PC's game alone */
+        static uint8_t n0;
+        s_open = s_warp = s_going = 0;
+        s_flags = s_before = 0;
+        if (Mq3Replaying()) return;
+        ++s_frame;
+        if (edge(SDL_SCANCODE_N, &n0)) s_counter = !s_counter;
+        return;
+    }
     ++frame; ++s_frame;
     fake_keys(frame);
     if (s_open_at >= 0 && frame == (unsigned)s_open_at) s_open = 1;
