@@ -1,0 +1,23 @@
+format_version = 1
+id = "mq3.english"
+version = "1.0.0"
+name = "English translation"
+author = "RPGOne (translation 1.0)"
+description = "The game's text in English: RPGOne's translation, applied in memory. The ROM file is not changed."
+resolver = "declarative"
+save_compatibility = "shared"
+
+[[target]]
+game_id = "magicalquest3-japan"
+rom_sha256 = "453359b20f78787fcfea0dafe715238f0ff3f1d6f4d729285dc72a8004131a3b"
+
+[[feature]]
+id = "translation"
+name = "English translation"
+description = "Shows the game's text in English. Use only one translation at a time."
+group = "Language"
+default_enabled = false
+
+[[plugin]]
+feature = "translation"
+id = "mq3.english"

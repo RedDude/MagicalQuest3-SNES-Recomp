@@ -1,0 +1,53 @@
+format_version = 1
+id = "mq3.suit"
+version = "1.0.0"
+name = "Quick costume change"
+author = "Magical Quest 3 Recomp"
+description = "Hold the costume button (A) and press a direction, or flick the right stick. For both players."
+resolver = "declarative"
+save_compatibility = "shared"
+
+[[target]]
+game_id = "magicalquest3-japan"
+rom_sha256 = "453359b20f78787fcfea0dafe715238f0ff3f1d6f4d729285dc72a8004131a3b"
+
+[[feature]]
+id = "suit"
+name = "Quick costume change"
+description = "Hold the costume button and press a direction (up normal, left knight, down magician, right lumberjack)."
+group = "Gameplay"
+default_enabled = true
+
+[[plugin]]
+feature = "suit"
+id = "mq3.suit"
+
+[[option]]
+feature = "suit"
+id = "button"
+label = "Hold this button and press a direction"
+type = "choice"
+default = "costume"
+
+[[option.choice]]
+value = "costume"
+label = "The game's costume button (A)"
+
+[[option.choice]]
+value = "select"
+label = "Select"
+
+[[option]]
+feature = "suit"
+id = "stick"
+label = "Also with the right stick, no button needed"
+type = "choice"
+default = "off"
+
+[[option.choice]]
+value = "off"
+label = "Off"
+
+[[option.choice]]
+value = "on"
+label = "On"

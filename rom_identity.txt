@@ -1,0 +1,13 @@
+# ROM identity for Mickey to Donald: Magical Adventure 3 - the single source of truth.
+# Read by the build (CMake), tools/regen.sh and scripts/package_release.sh.
+# Digests are of the bare image (512-byte copier header stripped).
+display_name    = Magical Quest 3 Starring Mickey and Donald
+rom_file        = Mickey to Donald - Magical Adventure 3 (Japan).sfc
+expected_crc32  = 32eea1e9
+expected_md5    = 4b87392aaf03517d3f45ebf06eb2d4bc
+expected_sha1   = 8a153f92ad2498fbf66e4cb100f6e5b950098044
+expected_sha256 = 453359b20f78787fcfea0dafe715238f0ff3f1d6f4d729285dc72a8004131a3b
+rom_size        = 2097152
+mapping         = hirom
+region          = Japan
+game_id         = magicalquest3-japan

@@ -1,0 +1,23 @@
+format_version = 1
+id = "mq3.split"
+version = "1.0.0"
+name = "Split screen"
+author = "Magical Quest 3 Recomp"
+description = "Two-player game: the screen splits when Mickey and Donald walk apart, and joins again when they meet."
+resolver = "declarative"
+save_compatibility = "shared"
+
+[[target]]
+game_id = "magicalquest3-japan"
+rom_sha256 = "453359b20f78787fcfea0dafe715238f0ff3f1d6f4d729285dc72a8004131a3b"
+
+[[feature]]
+id = "split"
+name = "Split screen"
+description = "Each player gets a camera of their own when one picture can not hold both."
+group = "Gameplay"
+default_enabled = true
+
+[[plugin]]
+feature = "split"
+id = "mq3.split"

@@ -1,0 +1,23 @@
+format_version = 1
+id = "mq3.wide"
+version = "1.0.0"
+name = "Widescreen"
+author = "Magical Quest 3 Recomp"
+description = "Levels fill a wide window: the picture grows sideways with the window (16:9 adds 46 pixels a side). Menus and the map keep the 4:3 picture."
+resolver = "declarative"
+save_compatibility = "shared"
+
+[[target]]
+game_id = "magicalquest3-japan"
+rom_sha256 = "453359b20f78787fcfea0dafe715238f0ff3f1d6f4d729285dc72a8004131a3b"
+
+[[feature]]
+id = "wide"
+name = "Widescreen levels"
+description = "Draw the level past the 4:3 edges when the window is wider."
+group = "Graphics"
+default_enabled = true
+
+[[plugin]]
+feature = "wide"
+id = "mq3.wide"

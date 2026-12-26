@@ -1,0 +1,23 @@
+format_version = 1
+id = "mq3.ptbr"
+version = "1.0.0"
+name = "Português (Brasil)"
+author = "RPGOne 1.0 (2020): Jonny, Goro's Lair, blade133bo"
+description = "Textos e gráficos em português, com acentos. Aplicado na memória: a ROM não é alterada."
+resolver = "declarative"
+save_compatibility = "shared"
+
+[[target]]
+game_id = "magicalquest3-japan"
+rom_sha256 = "453359b20f78787fcfea0dafe715238f0ff3f1d6f4d729285dc72a8004131a3b"
+
+[[feature]]
+id = "translation"
+name = "Português (Brasil)"
+description = "Mostra os textos em português. Use só uma tradução de cada vez."
+group = "Language"
+default_enabled = true
+
+[[plugin]]
+feature = "translation"
+id = "mq3.ptbr"

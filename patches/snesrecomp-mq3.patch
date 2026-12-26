@@ -1,0 +1,509 @@
+diff -u -r a/runner/src/common_cpu_infra.c b/runner/src/common_cpu_infra.c
+--- a/runner/src/common_cpu_infra.c
++++ b/runner/src/common_cpu_infra.c
+@@ -895,6 +895,10 @@
+   }
+   uint64_t delta = m - g_refresh_charged_upto;
+   s_refresh_phase += delta;
++  if (s_refresh_phase < 1364u) {  /* MQ3 patch: no division for most instructions */
++    g_refresh_charged_upto = m;
++    return;
++  }
+   uint64_t lines = s_refresh_phase / 1364u;
+   if (lines > 4096u) {            /* teleport, not execution */
+     s_refresh_phase = 0;
+diff -u -r a/runner/src/common_rtl.c b/runner/src/common_rtl.c
+--- a/runner/src/common_rtl.c
++++ b/runner/src/common_rtl.c
+@@ -1729,6 +1729,7 @@
+ 
+ static void WriteVramWord(Ppu *ppu, uint16 value) {
+   uint16_t adr = ppu->vramPointer;
++  ppu_rasterRecordVram(ppu, adr & 0x7fff, ppu->vram[adr & 0x7fff], value);
+   ppu->vram[adr & 0x7fff] = value;
+   ppu->vramWriteCount++;
+   // Atomic 16-bit STA $2118 hits both VRAM bytes at this word; record
+diff -u -r a/runner/src/snes/interp_bridge.c b/runner/src/snes/interp_bridge.c
+--- a/runner/src/snes/interp_bridge.c
++++ b/runner/src/snes/interp_bridge.c
+@@ -224,8 +224,25 @@
+     return cart_getRomPtr(g_snes->cart, bank, a) != NULL;
+ }
+ 
++/* MQ3 patch: ROM of a plain HiROM cart, where nothing but the bus clock and
++ * the open bus sees the read. NULL = take the general path. */
++static const uint8_t *bridge_plain_rom(uint32_t adr) {
++    const unsigned bank = adr >> 16 & 0xFF;
++    const Cart *cart;
++    if (bank < 0xC0 && (!(adr & 0x8000) || (bank & 0x40))) return NULL;
++    if (!g_snes || !(cart = g_snes->cart) || cart->type != CART_HIROM ||
++        (adr & 0x3FFFFF) >= cart->romSize) return NULL;
++    return cart->rom + (adr & 0x3FFFFF);
++}
+ static uint8_t bridge_bus_read(void *mem, uint32_t adr) {
+     CpuState *cpu = (CpuState *)mem;
++    const uint8_t *plain = bridge_plain_rom(adr);
++    if (!plain && (adr >> 17 & 0x7F) == 0x3F) plain = &cpu->ram[adr & 0x1FFFF];   /* $7E, $7F */
++    if (plain) {
++        bridge_timing_bus(adr);
++        cart_note_cpu_bus(g_snes->cart, (uint8_t)(adr >> 16), (uint16_t)adr);
++        return cpu->open_bus = *plain;
++    }
+     bridge_timing_bus(adr);
+     if (!bridge_read_is_stable(adr)) s_interp_volatile_read_epoch++;
+     int continuous=bridge_continuous_read(adr);
+@@ -427,6 +444,9 @@
+     InterpPreOpcodeHook hook;
+ } s_pre_opcode_hooks[kInterpPreOpcodeHookSlots];
+ static int s_pre_opcode_hook_count;
++/* MQ3 patch: 1 where some hook's PC has these low 12 bits, so the step loop
++ * walks the list only for a possible hit, not for every instruction. */
++static uint8_t s_pre_opcode_hook_page[4096];
+ static int s_pre_opcode_redirect_valid;
+ static uint32_t s_pre_opcode_redirect_pc24;
+ 
+@@ -440,6 +460,7 @@
+     s_pre_opcode_hooks[s_pre_opcode_hook_count].pc24=key;
+     s_pre_opcode_hooks[s_pre_opcode_hook_count].hook=hook;
+     ++s_pre_opcode_hook_count;
++    s_pre_opcode_hook_page[key & 4095] = 1;
+     return true;
+ }
+ 
+@@ -447,6 +468,7 @@
+                                        InterpPreOpcodeHook hook) {
+     if (!hook) {
+         s_pre_opcode_hook_count = 0;
++        memset(s_pre_opcode_hook_page, 0, sizeof s_pre_opcode_hook_page);
+         return;
+     }
+     const uint32_t key = pc24 & 0x7FFFFFu;
+@@ -460,6 +482,7 @@
+         s_pre_opcode_hooks[s_pre_opcode_hook_count].pc24 = key;
+         s_pre_opcode_hooks[s_pre_opcode_hook_count].hook = hook;
+         s_pre_opcode_hook_count++;
++        s_pre_opcode_hook_page[key & 4095] = 1;
+     } else {
+         static int warned;
+         if (!warned) {
+@@ -472,6 +495,18 @@
+     }
+ }
+ 
++enum { kIdleLapMax = 96 };
++typedef struct IdleStep { Interp816 in; uint8_t open_bus; int cyc; uint64_t master; } IdleStep;
++static uint32_t s_idle_pc;
++void interp_bridge_set_idle_loop(uint32_t pc24) { s_idle_pc = pc24 & 0xFFFFFFu; }
++static int idle_same_regs(const Interp816 *a, const Interp816 *b) {
++    return a->k == b->k && a->pc == b->pc && a->a == b->a && a->x == b->x &&
++           a->y == b->y && a->sp == b->sp && a->dp == b->dp && a->db == b->db &&
++           a->c == b->c && a->z == b->z && a->v == b->v && a->n == b->n &&
++           a->i == b->i && a->d == b->d && a->mf == b->mf && a->xf == b->xf &&
++           a->e == b->e;
++}
++
+ void interp_bridge_pre_opcode_redirect(uint32_t pc24) {
+     s_pre_opcode_redirect_pc24 = pc24 & 0xFFFFFFu;
+     s_pre_opcode_redirect_valid = 1;
+@@ -1552,7 +1587,15 @@
+         unsigned repeats;
+     } QuiescentState;
+     QuiescentState qring[64];
+-    memset(qring, 0, sizeof qring);
++    /* MQ3 patch: a repeat needs both epochs unchanged since the first visit,
++     * so the ring is searched only if this PC was seen in the present run of
++     * equal epochs. qseen[hash of PC] = the run it was last seen in. */
++    uint32_t qseen[128], qrun = 1;
++    uint64_t qrun_write = 0, qrun_read = 0;
++    if (auto_quiescent) {
++        memset(qring, 0, sizeof qring);
++        memset(qseen, 0, sizeof qseen);
++    }
+     /* Stable-poll detector state: the architectural state at the last few
+      * loop heads this frame branched back to (see the detector below). */
+     typedef struct PollHeadState {
+@@ -1588,8 +1631,52 @@
+         const char *_e = getenv("SNESRECOMP_NO_POLLGATE");
+         s_poll_gate = (_e && _e[0] && _e[0] != '0') ? 0 : 1;
+     }
++    /* The lap of the idle loop being recorded; idle_n < 0: none. */
++    static IdleStep idle_lap[kIdleLapMax];
++    int idle_n = -1;
++    uint64_t idle_write = 0, idle_volatile = 0;
++    const int idle_ok = auto_quiescent && s_idle_pc && g_snes && g_snes->cart &&
++        !g_snes->cart->superfx && !g_snes->cart->cx4 && !g_snes->cart->sa1 &&
++        !g_tier2_capture_active && !g_interp_bridge_pc_hook && !itrace_enabled();
+     for (; steps < step_cap; steps++) {
+         const uint32_t pc_before = ((uint32_t)in.k << 16) | in.pc;
++        if (pc_before == s_idle_pc && idle_ok) {
++            if (idle_n > 0 && idle_write == g_interp_bridge_write_epoch &&
++                idle_volatile == s_interp_volatile_read_epoch &&
++                idle_same_regs(&in, &idle_lap[0].in)) {
++                int at = 0, ran = 0;
++                while (!(steps && !idle_lap[at].in.i && g_snes->inIrq) &&
++                       !(s_lle_master_deadline && cpu->master_cycles >= s_lle_master_deadline) &&
++                       steps + 2 < step_cap) {
++                    const IdleStep *st = &idle_lap[at];
++                    cpu->cycles += (uint64_t)st->cyc;
++                    cpu->master_cycles += st->master;
++                    snes_refresh_charge();
++                    cpu->coprocessor_master_cycles = cpu->master_cycles;
++                    snes_sync_master_clock(g_snes, cpu->master_cycles);
++                    cart_sync_coprocessors(g_snes->cart, cpu->master_cycles);
++                    if (rtl_apu_extended_frame_timing() ||
++                        !interp_bridge_use_absolute_apu_timeline(
++                            rtl_apu_frame_timeline_active(), false, false)) {
++                        s_apu_pending_master += st->master;
++                        if (s_apu_pending_master >= bridge_bounce_flush_thresh()) bridge_apu_flush(cpu);
++                    }
++                    steps++;
++                    ran = 1;
++                    if (++at == idle_n) at = 0;
++                }
++                idle_n = -1;
++                if (ran) {
++                    in = idle_lap[at].in;
++                    cpu->open_bus = idle_lap[at].open_bus;
++                    continue;
++                }
++            } else {
++                idle_n = 0;
++                idle_write = g_interp_bridge_write_epoch;
++                idle_volatile = s_interp_volatile_read_epoch;
++            }
++        }
+ #ifdef SNESRECOMP_INTERP_PROFILE
+         g_interp_total_steps++;
+         interp_hist_init();
+@@ -1927,14 +2014,21 @@
+         }
+         if (auto_quiescent) {
+             QuiescentState now;
+-            memset(&now, 0, sizeof now);
++            now.repeats=0;
+             now.pc=pc_before; now.a=in.a; now.x=in.x; now.y=in.y;
+             now.sp=in.sp; now.dp=in.dp; now.db=in.db; now.k=in.k;
+             now.c=in.c; now.z=in.z; now.v=in.v; now.n=in.n; now.i=in.i;
+             now.d=in.d; now.mf=in.mf; now.xf=in.xf; now.e=in.e;
+             now.write_epoch=g_interp_bridge_write_epoch; now.step=steps;
+             now.continuous_read_epoch=s_interp_continuous_read_epoch;
+-            for (unsigned qi=0; qi<64; qi++) {
++            if (now.write_epoch != qrun_write || now.continuous_read_epoch != qrun_read) {
++                qrun_write=now.write_epoch; qrun_read=now.continuous_read_epoch;
++                qrun++;
++            }
++            uint32_t *const seen=&qseen[(pc_before ^ (pc_before >> 7)) & 127];
++            const int maybe=*seen==qrun;
++            *seen=qrun;
++            for (unsigned qi=0; maybe && qi<64; qi++) {
+                 QuiescentState *old=&qring[qi];
+                 if (old->step && steps-old->step<=256 &&
+                     old->pc==now.pc && old->a==now.a && old->x==now.x &&
+@@ -1973,7 +2067,7 @@
+             }
+             qring[steps & 63]=now;
+         }
+-        if (s_pre_opcode_hook_count > 0) {
++        if (s_pre_opcode_hook_page[pc_before & 4095]) {
+             const uint32_t key = pc_before & 0x7FFFFFu;
+             bool redirected = false;
+             for (int hi = 0; hi < s_pre_opcode_hook_count; hi++) {
+@@ -1981,6 +2075,7 @@
+                     sync_interp_to_cpu(&in, cpu);
+                     s_pre_opcode_redirect_valid = 0;
+                     s_pre_opcode_hooks[hi].hook(cpu, pc_before);
++                    idle_n = -1;
+                     sync_cpu_to_interp(cpu, &in);
+                     if (s_pre_opcode_redirect_valid) {
+                         in.k = (uint8_t)((s_pre_opcode_redirect_pc24 >> 16) & 0xFF);
+@@ -2441,6 +2536,10 @@
+         if (g_interp_bridge_pc_hook)
+             g_interp_bridge_pc_hook(pc_before & 0xFFFFFFu,
+                                     in.mf ? 1 : 0, in.xf ? 1 : 0);
++        if (idle_n >= 0) {
++            if (idle_n == kIdleLapMax) idle_n = -1;
++            else { idle_lap[idle_n].in = in; idle_lap[idle_n].open_bus = cpu->open_bus; }
++        }
+         int _cyc = interp816_runOpcode(&in);   /* executes the opcode; pushes/pops frames */
+         if (s_interp_pctrace && steps < 4)
+             fprintf(stderr, "[pctrace] step=%ld post-runOpcode cyc=%d pc=%02X:%04X\n",
+@@ -2473,6 +2572,10 @@
+                                ? (unsigned)_cyc - s_interp_bus_cycles : 0;
+             uint64_t _master = s_interp_bus_master + (uint64_t)_internal * 6u;
+             g_interp_bridge_steps++;
++            if (idle_n >= 0) {
++                idle_lap[idle_n].cyc = _cyc;
++                idle_lap[idle_n++].master = _master;
++            }
+             cpu->cycles        += (uint64_t)_cyc;
+             cpu->master_cycles += _master;
+             /* DRAM refresh tax — shared watermark with the AOT tier's
+@@ -2570,6 +2673,11 @@
+          * P/PC/PB here; host control flow deliberately discards guest PC/PB.
+          * Do not continue interpreting at the placeholder return address. */
+         if (stop_on_rti && op == 0x40) {
++            /* MQ3 patch: resume where this RTI went. A preemptive kernel ends
++             * its NMI with a task switch (Magical Quest 3: PHP / RTI at
++             * $80:8024 jumps to the scheduler $80:8041), so the popped PC is
++             * not always the interrupted one. For a plain handler it is. */
++            lle_resume_set(((uint32_t)in.k << 16) | in.pc, INTERP_RESUME_SITE_EXTERNAL, in.sp);
+             sync_interp_to_cpu(&in, cpu);
+             bridge_apu_flush(cpu);
+             return 1;
+diff -u -r a/runner/src/snes/interp_bridge.h b/runner/src/snes/interp_bridge.h
+--- a/runner/src/snes/interp_bridge.h
++++ b/runner/src/snes/interp_bridge.h
+@@ -141,6 +141,13 @@
+  * Up to 192 registrations may be armed (LoROM FastROM bit7 is masked). Calling with a
+  * non-NULL hook adds/replaces that PC; hook=NULL clears all slots. */
+ typedef void (*InterpPreOpcodeHook)(CpuState *cpu, uint32_t pc24);
++
++/* MQ3 patch: head of the game's idle loop (0 = none), exact bank. Once a lap
++ * from there comes back with the same registers, having written nothing and
++ * read only WRAM and ROM, further laps are not interpreted: only their time is
++ * charged, instruction by instruction, up to the interrupt or deadline that
++ * ends them. The outcome is the one of interpreting them. */
++void interp_bridge_set_idle_loop(uint32_t pc24);
+ void interp_bridge_set_pre_opcode_hook(uint32_t pc24,
+                                        InterpPreOpcodeHook hook);
+ /* Compose without replacing an existing owner's callback. Duplicate pairs are
+diff -u -r a/runner/src/snes/ppu.c b/runner/src/snes/ppu.c
+--- a/runner/src/snes/ppu.c
++++ b/runner/src/snes/ppu.c
+@@ -860,6 +860,30 @@
+   uint8 bits;
+ } PpuWindows;
+ 
++/* MQ3 patch: columns wanted by the host (ppu_setRenderClip), and whether they
++ * apply to the line now drawn: mosaic and the other modes count from the
++ * window's left edge, so they are drawn whole. */
++static int s_clip_left = 0, s_clip_right = 256;
++static bool s_clip_line;
++
++void ppu_setRenderClip(int left, int right) {
++  s_clip_left = IntMax(left, 0);
++  s_clip_right = IntMin(right, 256);
++  if (s_clip_left >= s_clip_right) s_clip_left = 0, s_clip_right = 256;
++}
++
++static void PpuWindows_Clip(PpuWindows *win) {
++  if (!s_clip_line) return;
++  uint first = 0, last = win->nr;
++  while (first + 1 < last && win->edges[first + 1] <= s_clip_left) first++;
++  while (last > first + 1 && win->edges[last - 1] >= s_clip_right) last--;
++  for (uint i = first; i <= last; i++) win->edges[i - first] = win->edges[i];
++  win->nr = last - first;
++  win->bits >>= first;
++  win->edges[0] = IntMax(win->edges[0], s_clip_left);
++  win->edges[win->nr] = IntMin(win->edges[win->nr], s_clip_right);
++}
++
+ // Per-layer widescreen side margin. BG3 (layer 2) carries the HUD and is
+ // clamped to the authentic 256-wide region so a BG3 status bar never tiles into
+ // the margins -- EXCEPT on scanlines >= wsBg3WidenY, where the game renders
+@@ -870,6 +894,7 @@
+                                                 ppu->extraRightCur);
+   win->nr = 1;
+   win->bits = 0;
++  PpuWindows_Clip(win);
+ }
+ 
+ static void PpuWindows_CalcWithExtra(PpuWindows *win, Ppu *ppu, uint layer,
+@@ -968,6 +993,7 @@
+ static void PpuWindows_Calc(PpuWindows *win, Ppu *ppu, uint layer, int y) {
+   PpuWindows_CalcWithExtra(win, ppu, layer, y,
+                            ppu->extraLeftCur, ppu->extraRightCur);
++  PpuWindows_Clip(win);
+ }
+ 
+ static void PpuWindowsSplit(PpuWindows *win, int16 *bias, int xpos) {
+@@ -2368,6 +2394,9 @@
+     return;
+   }
+ 
++  s_clip_line = (s_clip_left > 0 || s_clip_right < 256) && PPU_mode(ppu) == 1 &&
++                PPU_mosaicSize(ppu) <= 1 && !ppu->extraLeftRight;
++
+   // Default background is backdrop
+   ClearBackdrop(ppu, &ppu->bgBuffers[0]);
+ 
+@@ -2440,6 +2469,7 @@
+   uint32 *dst = (uint32*)&ppu->renderBuffer[(y - 1) * ppu->renderPitch], *dst_org = dst;
+ 
+   dst += compose_full_budget ? 0 : (ppu->extraLeftRight - ppu->extraLeftCur);
++  if (s_clip_line) dst += s_clip_left;
+ 
+   uint32 hud_world_left = kPpuExtraLeftRight - ppu->extraLeftCur;
+   uint32 hud_world_right = kPpuExtraLeftRight + 256 + ppu->extraRightCur;
+@@ -3224,6 +3254,73 @@
+   }
+ }
+ 
++/* VRAM written while the field is being scanned out (MQ3 patch). Magical
++ * Quest 3 blanks the screen on its bottom border and uploads sprite tiles
++ * there, before V=225: drawn from the final VRAM, the rows above showed the
++ * new tiles under the old OAM for one frame. Each such word is logged with
++ * the value it replaced; the render walk takes the log back, then puts every
++ * word in again at its line. Writes during vblank precede the first line and
++ * need no log. If the log overflows, the field is drawn from final VRAM.
++ * A DMA is charged to the beam before its bytes are moved, so an upload begun
++ * on the border can pass V=225 first. The closed field is not drawn yet: until
++ * the next frame begins such words go to the end of its log. */
++#define PPU_RASTER_VRAM_MAX 0x10000
++typedef struct { uint16_t key, adr, was, now; } PpuRasterVram;
++static struct { int count, over; PpuRasterVram e[PPU_RASTER_VRAM_MAX]; } s_vram_log[2];
++static int s_vram_next = -1;         /* next word to put back; -1 = none out */
++static int s_vram_tail;              /* past V=225, before the next frame */
++
++void ppu_rasterRecordVram(const Ppu *ppu, uint16_t adr, uint16_t was, uint16_t now) {
++  uint16_t key;
++  int n, f = s_raster_cur;
++  if (!s_raster_armed || s_raster_rendering || was == now ||
++      ppu != raster_machine_ppu())
++    return;
++  key = raster_key(g_snes->vPos);
++  if (key <= raster_key(0)) {
++    if (!s_vram_tail)
++      return;
++    f ^= 1;
++    key = 0xFFFF;                    /* after every line */
++  }
++  n = s_vram_log[f].count;
++  if (n >= PPU_RASTER_VRAM_MAX) {
++    s_vram_log[f].over = 1;
++    return;
++  }
++  s_vram_log[f].e[n].key = key;
++  s_vram_log[f].e[n].adr = adr;
++  s_vram_log[f].e[n].was = was;
++  s_vram_log[f].e[n].now = now;
++  s_vram_log[f].count = n + 1;
++}
++
++static void raster_vram_clear(int field) {
++  s_vram_log[field].count = s_vram_log[field].over = 0;
++}
++
++static void raster_vram_redo(Ppu *ppu, unsigned limit) {
++  const int f = s_raster_cur ^ 1;
++  if (s_vram_next < 0) return;
++  for (; s_vram_next < s_vram_log[f].count &&
++         s_vram_log[f].e[s_vram_next].key <= limit; s_vram_next++)
++    ppu->vram[s_vram_log[f].e[s_vram_next].adr] = s_vram_log[f].e[s_vram_next].now;
++}
++
++static void raster_vram_undo(Ppu *ppu) {
++  const int f = s_raster_cur ^ 1;
++  int i;
++  if (!s_raster_have_completed || s_vram_log[f].over) return;
++  for (i = s_vram_log[f].count - 1; i >= 0; i--)
++    ppu->vram[s_vram_log[f].e[i].adr] = s_vram_log[f].e[i].was;
++  s_vram_next = 0;
++}
++
++static void raster_vram_finish(Ppu *ppu) {
++  raster_vram_redo(ppu, 0xFFFF);
++  s_vram_next = -1;
++}
++
+ static void raster_snapshot(PpuRasterField *f, const Ppu *ppu) {
+   memcpy(f->regs, &ppu->inidisp, PPU_SAVESTATE_REGS_SIZE);
+   f->scrollPrev = ppu->scrollPrev;
+@@ -3237,11 +3334,13 @@
+ void ppu_rasterBegin(Ppu *ppu) {
+   /* A host that renders has finished with the previous field's replay. */
+   s_raster_rendering = 0;
++  s_vram_tail = 0;
+   if (s_raster_armed)
+     return;
+   s_raster_armed = 1;
+   s_raster_cur = 0;
+   s_raster_have_completed = 0;
++  raster_vram_clear(0);
+   raster_snapshot(&s_field[0], ppu);
+ }
+ 
+@@ -3250,7 +3349,10 @@
+   if (!s_raster_armed || !ppu)
+     return;
+   s_raster_rendering = 0;
++  raster_vram_finish(ppu);
+   s_raster_cur ^= 1;
++  raster_vram_clear(s_raster_cur);
++  s_vram_tail = 1;
+   s_raster_have_completed = 1;
+   raster_snapshot(&s_field[s_raster_cur], ppu);
+ }
+@@ -3261,6 +3363,10 @@
+   s_raster_rendering = 0;
+   s_raster_render = NULL;
+   s_raster_hdmaen_pending = 0;
++  s_vram_next = -1;
++  s_vram_tail = 0;
++  raster_vram_clear(0);
++  raster_vram_clear(1);
+ }
+ 
+ void ppu_rasterRecord(uint16_t reg, uint16_t line, uint8_t val) {
+@@ -3306,6 +3412,8 @@
+   ppu->scrollPrev = f->scrollPrev;
+   ppu->scrollPrev2 = f->scrollPrev2;
+   ppu->m7prev = f->m7prev;
++  raster_vram_finish(ppu);           /* a walk that never ended */
++  raster_vram_undo(ppu);
+   s_raster_render = f;
+   s_raster_next = 0;
+   s_raster_hdmaen_pending = 0;
+@@ -3324,6 +3432,7 @@
+   uint16_t limit;
+   if (!s_raster_armed || !f || line < 0) return;
+   limit = raster_key((uint16_t)line);
++  raster_vram_redo(ppu, limit);
+   /* Entries are in beam order within a field, so a moving cursor is enough.
+    * A write at line L lands mid-line on hardware; whole-line granularity
+    * applies it from the line the host names on. Replaying through ppu_write
+@@ -3355,6 +3464,7 @@
+   int i;
+   if (!s_raster_armed || !s_raster_rendering) return;
+   s_raster_rendering = 0;
++  raster_vram_finish(ppu);
+   if (s_raster_have_completed) {
+     f = &s_field[s_raster_cur];
+     for (i = 0; i < f->count; i++)
+@@ -3539,7 +3649,9 @@
+     case 0x18: {
+       // TODO: vram access during rendering (also cgram and oam)
+       uint16_t vramAdr = ppu_getVramRemap(ppu);
+-      ppu->vram[vramAdr & 0x7fff] = (ppu->vram[vramAdr & 0x7fff] & 0xff00) | val;
++      const uint16_t was = ppu->vram[vramAdr & 0x7fff];
++      ppu->vram[vramAdr & 0x7fff] = (was & 0xff00) | val;
++      ppu_rasterRecordVram(ppu, vramAdr & 0x7fff, was, ppu->vram[vramAdr & 0x7fff]);
+       ppu->vramWriteCount++;
+       // $2118 == low byte of word; byte_addr = word << 1.
+       debug_server_on_vram_write(((uint32_t)(vramAdr & 0x7fff) << 1), val);
+@@ -3555,7 +3667,9 @@
+     }
+     case 0x19: {
+       uint16_t vramAdr = ppu_getVramRemap(ppu);
+-      ppu->vram[vramAdr & 0x7fff] = (ppu->vram[vramAdr & 0x7fff] & 0x00ff) | (val << 8);
++      const uint16_t was = ppu->vram[vramAdr & 0x7fff];
++      ppu->vram[vramAdr & 0x7fff] = (was & 0x00ff) | (val << 8);
++      ppu_rasterRecordVram(ppu, vramAdr & 0x7fff, was, ppu->vram[vramAdr & 0x7fff]);
+       ppu->vramWriteCount++;
+       // $2119 == high byte of word; byte_addr = (word << 1) + 1.
+       debug_server_on_vram_write(((uint32_t)(vramAdr & 0x7fff) << 1) + 1, val);
+diff -u -r a/runner/src/snes/ppu.h b/runner/src/snes/ppu.h
+--- a/runner/src/snes/ppu.h
++++ b/runner/src/snes/ppu.h
+@@ -607,6 +607,11 @@
+ int  ppu_rasterTakeHdmaen(uint8_t *out);
+ void ppu_rasterRecord(uint16_t reg, uint16_t line, uint8_t val);
+ void ppu_rasterApplyLine(Ppu *ppu, int line);
++/* One VRAM word written by the guest; see the VRAM log in ppu.c. */
++/* Draw only columns left..right-1 from now on (0, 256 = all); the others keep
++ * what the buffer had. For hosts that draw a field again and use a part. */
++void ppu_setRenderClip(int left, int right);
++void ppu_rasterRecordVram(const Ppu *ppu, uint16_t adr, uint16_t was, uint16_t now);
+ /* Called by the beam walk when it reaches V=225. */
+ void ppu_rasterFieldBoundary(void);
+ /* Disarm, for a machine rebuild (session reset). */

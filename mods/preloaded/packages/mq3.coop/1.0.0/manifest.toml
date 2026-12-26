@@ -1,0 +1,38 @@
+format_version = 1
+id = "mq3.coop"
+version = "1.0.0"
+name = "Co-op"
+author = "Magical Quest 3 Recomp"
+description = "Two-player game: Mickey and Donald share their coins, up to 9999, shown once in the middle of the screen."
+resolver = "declarative"
+save_compatibility = "shared"
+
+[[target]]
+game_id = "magicalquest3-japan"
+rom_sha256 = "453359b20f78787fcfea0dafe715238f0ff3f1d6f4d729285dc72a8004131a3b"
+
+[[feature]]
+id = "coop"
+name = "Shared coins"
+description = "One coin counter for both players. Nothing changes in a one-player game."
+group = "Gameplay"
+default_enabled = true
+
+[[plugin]]
+feature = "coop"
+id = "mq3.coop"
+
+[[option]]
+feature = "coop"
+id = "hud"
+label = "Player 1 HUD"
+type = "choice"
+default = "mirror"
+
+[[option.choice]]
+value = "mirror"
+label = "Mirrored (frame by the coins, hearts to the left)"
+
+[[option.choice]]
+value = "classic"
+label = "Classic (frame at the left edge)"

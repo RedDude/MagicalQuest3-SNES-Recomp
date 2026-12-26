@@ -1,0 +1,23 @@
+format_version = 1
+id = "mq3.fill"
+version = "1.0.0"
+name = "Full height"
+author = "Magical Quest 3 Recomp"
+description = "The game leaves 10 lines at the top and 5 at the bottom of every level black. They are cut and the picture is enlarged to fill the window. Menus and the map use all lines and stay as they are."
+resolver = "declarative"
+save_compatibility = "shared"
+
+[[target]]
+game_id = "magicalquest3-japan"
+rom_sha256 = "453359b20f78787fcfea0dafe715238f0ff3f1d6f4d729285dc72a8004131a3b"
+
+[[feature]]
+id = "fill"
+name = "Cut the black lines in levels"
+description = "Enlarge the level picture over the black lines at the top and bottom."
+group = "Graphics"
+default_enabled = true
+
+[[plugin]]
+feature = "fill"
+id = "mq3.fill"

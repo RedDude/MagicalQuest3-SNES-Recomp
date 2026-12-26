@@ -1,0 +1,23 @@
+format_version = 1
+id = "mq3.run"
+version = "1.0.0"
+name = "Run button"
+author = "Magical Quest 3 Recomp"
+description = "Hold X while walking to run, with the game's own run animation. For both players."
+resolver = "declarative"
+save_compatibility = "shared"
+
+[[target]]
+game_id = "magicalquest3-japan"
+rom_sha256 = "453359b20f78787fcfea0dafe715238f0ff3f1d6f4d729285dc72a8004131a3b"
+
+[[feature]]
+id = "run"
+name = "Run with X"
+description = "Hold X and a direction to run. A jump keeps the speed while X is held."
+group = "Gameplay"
+default_enabled = true
+
+[[plugin]]
+feature = "run"
+id = "mq3.run"

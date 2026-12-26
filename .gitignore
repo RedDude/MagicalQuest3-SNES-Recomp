@@ -1,0 +1,67 @@
+# Generated recompiler output — derived from a copyrighted ROM. Never commit.
+/src/gen/
+/recomp/funcs.h
+
+# The ROM itself, in every form. Players supply their own.
+*.sfc
+*.smc
+*.fig
+/*.rar
+*.srm
+
+# Build trees and packaged output
+/build/
+/build-*/
+/dist/
+/saves/
+
+# Local probe output that names paths on one machine
+/rom_probe.json
+
+# Launcher/runtime state written beside the executable (and in the repo root
+# when the game is run from there): the cached ROM path, keybinds, settings.
+# All of it is one machine's, none of it is the project's.
+/rom.cfg
+/keybinds.ini
+/config.ini
+/input.ini
+
+.DS_Store
+
+# Local backups and temporary investigation files
+/backup_antes_cfg_roots/
+/tier2_audit/
+/tier2_teste/
+*.obj
+*.bak
+*.backup
+*.backup_*
+*.widescreen-save
+/last_run_report.json
+
+# Local build and test artifacts
+/build/
+/build-*/
+/dist/
+/saves/
+
+# Local backup files inside framework submodule
+/snesrecomp/**/*.backup
+/snesrecomp/**/*.backup_*
+
+# Art/ROM-derived assets and local release files: not committed
+/assets/
+/mods/preloaded/packages/mq3.split/**/*.png
+/mods/preloaded/packages/mq3.split/**/*.bin
+/*.png
+/*.zip
+/*.exe
+/Magical Quest*/
+/The Magical Quest*/
+/disc.cfg
+/README.txt
+/SOURCE_REVISIONS
+__pycache__/
+# Made from a translated ROM
+*.bps
+*.ips
