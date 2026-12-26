@@ -106,6 +106,18 @@ The `'` key (or the one above Tab) opens it and stops the game.
 
 Needs GCC (or Clang), CMake, Ninja and Python. `tools/dev/env.sh` puts the portable set used here on the path.
 
+Get the source with its submodules, then apply our framework changes once:
+
+```sh
+git clone --recursive https://github.com/RedDude/MagicalQuest3-SNES-Recomp.git
+cd MagicalQuest3-SNES-Recomp
+git -C snesrecomp apply ../patches/snesrecomp-mq3.patch
+```
+
+Put the Japanese ROM in this folder, or pass it with `tools/regen.sh --rom <path>`. The translation files
+(`translation.ips`, `translation.bps`) are not in the repository: add them to their package folders in
+`mods/preloaded/packages/`. Then build:
+
 ```sh
 . tools/dev/env.sh
 tools/regen.sh                       # recompiles the ROM into src/gen
@@ -114,7 +126,7 @@ ninja -C <build> MagicalQuest3SNESRecomp
 ```
 
 `snesrecomp/` carries some changes of ours, kept in `patches/snesrecomp-mq3.patch`; apply it again after updating the
-framework (`patch -p1 -d snesrecomp < patches/snesrecomp-mq3.patch`):
+framework:
 
 - The game switches between three tasks by returning from its NMI to its own scheduler; the framework resumed the
   interrupted code instead.
@@ -122,6 +134,8 @@ framework (`patch -p1 -d snesrecomp < patches/snesrecomp-mq3.patch`):
   field with the new tiles, so a sprite was scrambled for one frame each time its animation changed.
 - Speed only, with the same result to the byte: the interpreter does less work per instruction, the wait loop of the
   game's scheduler is counted instead of interpreted, and a field drawn again draws only the columns that are used.
+- The `FastROM` setting, and the frame driver's position in save states.
+- Mode 7 EXTBG, the launcher's widescreen choice, a `savestate` script command and packaging fixes.
 
 Addresses and test tools: [docs/RE_NOTES.md](docs/RE_NOTES.md).
 

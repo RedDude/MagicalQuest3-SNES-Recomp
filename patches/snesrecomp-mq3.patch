@@ -1,7 +1,109 @@
-diff -u -r a/runner/src/common_cpu_infra.c b/runner/src/common_cpu_infra.c
+diff --git a/host/snesrecomp_codegen_host.c b/host/snesrecomp_codegen_host.c
+index 13040e4..f77f072 100644
+--- a/host/snesrecomp_codegen_host.c
++++ b/host/snesrecomp_codegen_host.c
+@@ -1255,7 +1255,10 @@ static int write_windows_deferred_rebuild_helper(char* err_msg, size_t err_cap)
+             "if exist \"%%PACK%%\\env.bat\" call \"%%PACK%%\\env.bat\"\r\n"
+             "cd /d \"%%ROOT%%\"\r\n"
+             /* A setup zip ships no build tree: configure on first rebuild. */
+-            "if not exist \"%%BUILD_DIR%%\\CMakeCache.txt\" (\r\n"
++            "if not exist \"%%BUILD_DIR%%\\CMakeCache.txt\" goto configure_build\r\n"
++            "if not exist \"%%BUILD_DIR%%\\build.ninja\" goto configure_build\r\n"
++            "goto build_game\r\n"
++            ":configure_build\r\n"
+             /* Zip time is zone-less; files unpacked west of the packer sit
+              * in the future and ninja regenerates forever. Pull them back. */
+             "  powershell -NoProfile -Command \"Get-ChildItem -Recurse -File "
+@@ -1270,7 +1273,7 @@ static int write_windows_deferred_rebuild_helper(char* err_msg, size_t err_cap)
+             "    pause\r\n"
+             "    exit /b 1\r\n"
+             "  )\r\n"
+-            ")\r\n"
++            ":build_game\r\n"
+             "echo Building...\r\n"
+             /* The console shows the build live; the log keeps it for a
+              * failure report after the window has gone. */
+diff --git a/recompiler/v2/emitter_helpers.py b/recompiler/v2/emitter_helpers.py
+index 76d99e3..1bd1d2d 100644
+--- a/recompiler/v2/emitter_helpers.py
++++ b/recompiler/v2/emitter_helpers.py
+@@ -28,8 +28,15 @@ def runtime_code_speed(pc24: int):
+     slow, low_fast = region_speed(low, 0), region_speed(low, 1)
+     high_slow, high_fast = region_speed(low | 0x800000, 0), region_speed(low | 0x800000, 1)
+     if slow == low_fast == high_slow == high_fast:
++        # LoROM code ($8000+, banks $00-$3F) is priced fast at runtime when
++        # config FastROM=1 (g_fastrom_emu) -- no ROM patch needed.
++        if slow == 8 and (low & 0xFFFF) >= 0x8000 and ((low >> 16) & 0xFF) <= 0x3F:
++            return "(g_fastrom_emu ? 6 : 8)", None
+         return str(slow), slow
+     assert slow == low_fast == high_slow
++    if slow == 8:
++        return (f"((g_fastrom_emu || (g_memsel && (cpu->PB & 0x80))) ? "
++                f"{high_fast} : {slow})"), None
+     return f"((g_memsel && (cpu->PB & 0x80)) ? {high_fast} : {slow})", None
+ 
+ 
+diff --git a/runner/src/beam_frame_driver.c b/runner/src/beam_frame_driver.c
+index d6086b3..baf71d9 100644
+--- a/runner/src/beam_frame_driver.c
++++ b/runner/src/beam_frame_driver.c
+@@ -22,6 +22,7 @@
+ #include "snes/sa1.h"
+ #include "snes/snes.h"
+ #include "snes/superfx.h"
++#include "snes/saveload.h"
+ 
+ extern CpuState g_cpu;
+ extern Ppu *g_ppu;
+@@ -269,3 +270,17 @@ void snes_beam_frame_driver_reset(void) {
+   s_resume_pc = 0;
+   s_wai_halted = false;
+ }
++
++#define BFD_STATE_MAGIC 0x31444642u /* "BFD1" */
++
++bool snes_beam_frame_driver_saveload(struct SaveLoadInfo *sli, bool loading) {
++  uint32_t rec[3] = { BFD_STATE_MAGIC, s_resume_pc, s_wai_halted ? 1u : 0u };
++  sli->func(sli, rec, sizeof rec);
++  if (!loading)
++    return true;
++  if (rec[0] != BFD_STATE_MAGIC)
++    return false;
++  s_resume_pc = rec[1];
++  s_wai_halted = rec[2] != 0;
++  return true;
++}
+diff --git a/runner/src/beam_frame_driver.h b/runner/src/beam_frame_driver.h
+index 60804fc..6738a13 100644
+--- a/runner/src/beam_frame_driver.h
++++ b/runner/src/beam_frame_driver.h
+@@ -1,6 +1,8 @@
+ #ifndef SNESRECOMP_BEAM_FRAME_DRIVER_H
+ #define SNESRECOMP_BEAM_FRAME_DRIVER_H
+ 
++#include <stdbool.h>
++
+ /* Beam-aligned frame driver for whole-program LLE ports.
+  *
+  * One host frame is one PPU field, cut where hardware raises NMI: the beam's
+@@ -29,4 +31,12 @@ void snes_beam_frame_driver_draw_ppu_frame_observed(
+ /* Forget the booted machine: the next frame starts from the reset vector. */
+ void snes_beam_frame_driver_reset(void);
+ 
++/* Streams the driver's host-side execution position (resume PC, WAI halt)
++ * through a savestate's game chunk. The guest blob cannot carry it, and a
++ * load that keeps the live session's resume PC resumes code that does not
++ * match the loaded RAM/stack -- the game hangs. Bidirectional like
++ * snes_saveload. Returns false (and leaves state untouched) on a bad chunk. */
++struct SaveLoadInfo;
++bool snes_beam_frame_driver_saveload(struct SaveLoadInfo *sli, bool loading);
++
+ #endif /* SNESRECOMP_BEAM_FRAME_DRIVER_H */
+diff --git a/runner/src/common_cpu_infra.c b/runner/src/common_cpu_infra.c
+index 2d1f2e0..8569499 100644
 --- a/runner/src/common_cpu_infra.c
 +++ b/runner/src/common_cpu_infra.c
-@@ -895,6 +895,10 @@
+@@ -895,6 +895,10 @@ void snes_refresh_charge(void) {
    }
    uint64_t delta = m - g_refresh_charged_upto;
    s_refresh_phase += delta;
@@ -12,10 +114,32 @@ diff -u -r a/runner/src/common_cpu_infra.c b/runner/src/common_cpu_infra.c
    uint64_t lines = s_refresh_phase / 1364u;
    if (lines > 4096u) {            /* teleport, not execution */
      s_refresh_phase = 0;
-diff -u -r a/runner/src/common_rtl.c b/runner/src/common_rtl.c
+diff --git a/runner/src/common_rtl.c b/runner/src/common_rtl.c
+index a56966b..91330f5 100644
 --- a/runner/src/common_rtl.c
 +++ b/runner/src/common_rtl.c
-@@ -1729,6 +1729,7 @@
+@@ -288,6 +288,12 @@ static uint64_t rtl_apu_guest_cycle(void) {
+ // memsel-independent there), so this stays 0 and the emitted charge is constant.
+ uint8_t g_memsel = 0;
+ 
++// FastROM *emulation* (config.ini [General] FastROM=1). Unlike g_memsel this is
++// not guest state: it models the Master Linkuei-style FastROM hack's speedup
++// without patching the ROM, by pricing every ROM access ($8000-$FFFF of banks
++// $00-$BF, and $C0-$FF) at 6 master clocks. Generated blocks reference it.
++uint8_t g_fastrom_emu = 0;
++
+ // Axis-7 determinism: diagnostic per-frame WRAM fingerprint ring. FNV-1a of
+ // the full 128 KiB g_ram each frame, keyed by frame number. Trace and co-sim
+ // builds retain the forensic history; production omits both the hash and ring.
+@@ -994,6 +1000,7 @@ bool RtlLoadSnapshot(const char *filename) {
+   }
+   g_snes->beamMasterLast = g_cpu.master_cycles;
+   snes_mod_audio_stop_all();
++  ppu_rasterReset();
+   PpuResetWidescreenOamHistory(g_snes->ppu);
+   /* Post-load reconciliation: host-side execution state (fibers, HLE
+    * scheduler bookkeeping) cannot live in the guest snapshot; give the
+@@ -1722,6 +1729,7 @@ uint16 ReadRegWord(uint16 reg) {
  
  static void WriteVramWord(Ppu *ppu, uint16 value) {
    uint16_t adr = ppu->vramPointer;
@@ -23,10 +147,134 @@ diff -u -r a/runner/src/common_rtl.c b/runner/src/common_rtl.c
    ppu->vram[adr & 0x7fff] = value;
    ppu->vramWriteCount++;
    // Atomic 16-bit STA $2118 hits both VRAM bytes at this word; record
-diff -u -r a/runner/src/snes/interp_bridge.c b/runner/src/snes/interp_bridge.c
+diff --git a/runner/src/cpu_state.c b/runner/src/cpu_state.c
+index 57fe6bc..eb29061 100644
+--- a/runner/src/cpu_state.c
++++ b/runner/src/cpu_state.c
+@@ -355,10 +355,10 @@ uint32_t cpu_region_speed(uint32_t adr) {
+     uint8_t bank = (uint8_t)(adr >> 16);
+     uint16_t a = (uint16_t)adr;
+     if (bank >= 0x40 && bank <= 0x7f) return 8;
+-    if (bank >= 0xc0) return g_memsel ? 6 : 8;
++    if (bank >= 0xc0) return (g_memsel || g_fastrom_emu) ? 6 : 8;
+     if (a >= 0x8000) {
+-        if (bank <= 0x3f) return 8;
+-        return g_memsel ? 6 : 8;
++        if (bank <= 0x3f) return g_fastrom_emu ? 6 : 8;
++        return (g_memsel || g_fastrom_emu) ? 6 : 8;
+     }
+     if (a < 0x2000) return 8;
+     if (a < 0x4000) return 6;
+diff --git a/runner/src/cpu_state.h b/runner/src/cpu_state.h
+index f9b1e26..870641e 100644
+--- a/runner/src/cpu_state.h
++++ b/runner/src/cpu_state.h
+@@ -510,6 +510,7 @@ void wlog_scope_exit(void);
+  * declared here so every generated translation unit (which always includes
+  * cpu_state.h) can see it. SlowROM games never set it and emit no reference. */
+ extern uint8_t g_memsel;
++extern uint8_t g_fastrom_emu;  /* config FastROM=1: ROM accesses cost 6, not 8 */
+ 
+ /* Diagnostic — generated functions can call this to log entry. */
+ void cpu_dbg_funcname(const char *name);
+diff --git a/runner/src/desktop/host_main.c b/runner/src/desktop/host_main.c
+index 3bc3905..6afbbb0 100644
+--- a/runner/src/desktop/host_main.c
++++ b/runner/src/desktop/host_main.c
+@@ -583,6 +583,7 @@ static void PreparePpuFrame(void) {
+   int fh = g_game->frame_height > 0 ? g_game->frame_height : 224;
+   if (g_game->prepare_frame)
+     g_game->prepare_frame(drawable_width, drawable_height, &fw, &fh);
++
+   int max_width = g_game->native_widescreen ? kPpuBufWidth : kSnesDesktopMaxFrameWidth;
+   if (fw <= 0 || fw > max_width) fw = 256;
+   if (fh <= 0 || fh > 240) fh = 224;
+@@ -814,11 +815,13 @@ static void LoadScript(const char *path) {
+       e->mask = kScriptTurbo | (strcmp(arg1, "on") == 0 ? 1u : 0u);
+       e->wait_frames = pending_wait;
+       pending_wait = 0;
+-    } else if (strcmp(cmd, "loadstate") == 0) {
++    } else if (strcmp(cmd, "loadstate") == 0 || strcmp(cmd, "savestate") == 0) {
+       int slot = 0;
+       sscanf(line, "%*s %d", &slot);
+       ScriptEntry *e = NewScriptEntry(&cap);
+-      e->mask = kScriptLoadState | (slot & 0xF);
++      /* savestate rides the loadstate entry with bit 4 set (slot is 0-15). */
++      e->mask = kScriptLoadState | (slot & 0xF) |
++                (strcmp(cmd, "savestate") == 0 ? 0x10u : 0u);
+       e->hold_frames = 1;
+       e->wait_frames = pending_wait;
+       pending_wait = 0;
+@@ -989,6 +992,10 @@ static uint32 TickScript(void) {
+   if (g_script_phase == 0) {
+     if (g_script_counter > 0) {
+       g_script_counter--;
++      if ((e->mask & kScriptLoadState) && (e->mask & 0x10u)) {
++        RtlSaveLoad(kSaveLoad_Save, e->mask & 0xF);
++        return 0;
++      }
+       if (e->mask & kScriptLoadState) {
+         RtlSaveLoad(kSaveLoad_Load, e->mask & 0xF);
+         GameReset();
+@@ -2643,7 +2650,7 @@ static void LauncherSeed(RecompLauncherCSettings *ls, RecompLauncherCGameInfo *g
+   ls->fullscreen    = g_config.fullscreen;
+   ls->ignore_aspect = g_config.ignore_aspect_ratio;
+   ls->linear_filter = g_config.linear_filtering;
+-  ls->aspect_index = SnesDisplayAspect_Clamp(g_config.display_aspect);
++  ls->aspect_index = game->widescreen_supported ? (g_config.widescreen ? 1 : 0) : SnesDisplayAspect_Clamp(g_config.display_aspect);
+   if (g_config.shader)
+     snprintf(ls->shader_path, sizeof(ls->shader_path), "%s", g_config.shader);
+   ls->enable_audio  = g_config.enable_audio;
+@@ -2713,6 +2720,7 @@ static void LauncherSeed(RecompLauncherCSettings *ls, RecompLauncherCGameInfo *g
+   gi->num_known_sha1 = (size_t)(game->known_sha1_hex
+                                     ? game->num_known_sha1 : 0);
+   gi->widescreen_supported = game->widescreen_supported;
++  gi->aspect_mask = game->widescreen_supported ? 0x3 : 0;
+   gi->msu1_supported = game->msu1_supported;
+   /* Capability rows: each is drawn only because this host wires it. A
+    * row that does nothing is worse than no row. */
+@@ -2781,7 +2789,9 @@ static void LauncherCommit(const RecompLauncherCSettings *ls, const char *config
+   g_config.fullscreen          = (uint8)ls->fullscreen;
+   g_config.ignore_aspect_ratio = ls->ignore_aspect != 0;
+   g_config.linear_filtering    = ls->linear_filter != 0;
+-  if (game->display_aspect_supported)
++  if (game->widescreen_supported)
++    g_config.widescreen = (ls->aspect_index == 1);
++  else if (game->display_aspect_supported)
+     g_config.display_aspect = (uint8)SnesDisplayAspect_Clamp(ls->aspect_index);
+   if (game->shader_supported) {
+     static char shader_path[sizeof(ls->shader_path)];
+diff --git a/runner/src/desktop/mmx_config.c b/runner/src/desktop/mmx_config.c
+index 2743775..e0ae364 100644
+--- a/runner/src/desktop/mmx_config.c
++++ b/runner/src/desktop/mmx_config.c
+@@ -9,6 +9,7 @@
+ #include <string.h>
+ #include "sdl_compat.h"
+ #include "util.h"
++#include "cpu_state.h"
+ 
+ enum {
+   kKeyMod_ScanCode = 0x200,
+@@ -598,6 +599,13 @@ static bool HandleIniConfig(int section, const char *key, char *value) {
+       return true;
+     } else if (StringEqualsNoCase(key, "DisplayPerfInTitle")) {
+       return ParseBool(value, &g_config.display_perf_title);
++    } else if (StringEqualsNoCase(key, "FastROM")) {
++      /* Emulates the FastROM hack's timing in the recomp itself: every ROM
++       * access is priced at 6 master clocks instead of 8. No ROM patch. */
++      bool v = false;
++      bool ok = ParseBool(value, &v);
++      g_fastrom_emu = v ? 1 : 0;
++      return ok;
+     } else if (StringEqualsNoCase(key, "DisableFrameDelay")) {
+       return ParseBool(value, &g_config.disable_frame_delay);
+     } else if (StringEqualsNoCase(key, "EnableSnes9xOracle")) {
+diff --git a/runner/src/snes/interp_bridge.c b/runner/src/snes/interp_bridge.c
+index c1e48eb..8ad90df 100644
 --- a/runner/src/snes/interp_bridge.c
 +++ b/runner/src/snes/interp_bridge.c
-@@ -224,8 +224,25 @@
+@@ -224,8 +224,25 @@ static int bridge_read_is_stable(uint32_t adr) {
      return cart_getRomPtr(g_snes->cart, bank, a) != NULL;
  }
  
@@ -52,7 +300,7 @@ diff -u -r a/runner/src/snes/interp_bridge.c b/runner/src/snes/interp_bridge.c
      bridge_timing_bus(adr);
      if (!bridge_read_is_stable(adr)) s_interp_volatile_read_epoch++;
      int continuous=bridge_continuous_read(adr);
-@@ -427,6 +444,9 @@
+@@ -427,6 +444,9 @@ static struct {
      InterpPreOpcodeHook hook;
  } s_pre_opcode_hooks[kInterpPreOpcodeHookSlots];
  static int s_pre_opcode_hook_count;
@@ -62,7 +310,7 @@ diff -u -r a/runner/src/snes/interp_bridge.c b/runner/src/snes/interp_bridge.c
  static int s_pre_opcode_redirect_valid;
  static uint32_t s_pre_opcode_redirect_pc24;
  
-@@ -440,6 +460,7 @@
+@@ -440,6 +460,7 @@ bool interp_bridge_add_pre_opcode_hook(uint32_t pc24, InterpPreOpcodeHook hook)
      s_pre_opcode_hooks[s_pre_opcode_hook_count].pc24=key;
      s_pre_opcode_hooks[s_pre_opcode_hook_count].hook=hook;
      ++s_pre_opcode_hook_count;
@@ -70,7 +318,7 @@ diff -u -r a/runner/src/snes/interp_bridge.c b/runner/src/snes/interp_bridge.c
      return true;
  }
  
-@@ -447,6 +468,7 @@
+@@ -447,6 +468,7 @@ void interp_bridge_set_pre_opcode_hook(uint32_t pc24,
                                         InterpPreOpcodeHook hook) {
      if (!hook) {
          s_pre_opcode_hook_count = 0;
@@ -78,7 +326,7 @@ diff -u -r a/runner/src/snes/interp_bridge.c b/runner/src/snes/interp_bridge.c
          return;
      }
      const uint32_t key = pc24 & 0x7FFFFFu;
-@@ -460,6 +482,7 @@
+@@ -460,6 +482,7 @@ void interp_bridge_set_pre_opcode_hook(uint32_t pc24,
          s_pre_opcode_hooks[s_pre_opcode_hook_count].pc24 = key;
          s_pre_opcode_hooks[s_pre_opcode_hook_count].hook = hook;
          s_pre_opcode_hook_count++;
@@ -86,7 +334,7 @@ diff -u -r a/runner/src/snes/interp_bridge.c b/runner/src/snes/interp_bridge.c
      } else {
          static int warned;
          if (!warned) {
-@@ -472,6 +495,18 @@
+@@ -472,6 +495,18 @@ void interp_bridge_set_pre_opcode_hook(uint32_t pc24,
      }
  }
  
@@ -105,7 +353,7 @@ diff -u -r a/runner/src/snes/interp_bridge.c b/runner/src/snes/interp_bridge.c
  void interp_bridge_pre_opcode_redirect(uint32_t pc24) {
      s_pre_opcode_redirect_pc24 = pc24 & 0xFFFFFFu;
      s_pre_opcode_redirect_valid = 1;
-@@ -1552,7 +1587,15 @@
+@@ -1552,7 +1587,15 @@ static int _interp_run_core(CpuState *cpu, uint32_t entry_pc24,
          unsigned repeats;
      } QuiescentState;
      QuiescentState qring[64];
@@ -122,7 +370,7 @@ diff -u -r a/runner/src/snes/interp_bridge.c b/runner/src/snes/interp_bridge.c
      /* Stable-poll detector state: the architectural state at the last few
       * loop heads this frame branched back to (see the detector below). */
      typedef struct PollHeadState {
-@@ -1588,8 +1631,52 @@
+@@ -1588,8 +1631,52 @@ static int _interp_run_core(CpuState *cpu, uint32_t entry_pc24,
          const char *_e = getenv("SNESRECOMP_NO_POLLGATE");
          s_poll_gate = (_e && _e[0] && _e[0] != '0') ? 0 : 1;
      }
@@ -175,7 +423,7 @@ diff -u -r a/runner/src/snes/interp_bridge.c b/runner/src/snes/interp_bridge.c
  #ifdef SNESRECOMP_INTERP_PROFILE
          g_interp_total_steps++;
          interp_hist_init();
-@@ -1927,14 +2014,21 @@
+@@ -1927,14 +2014,21 @@ static int _interp_run_core(CpuState *cpu, uint32_t entry_pc24,
          }
          if (auto_quiescent) {
              QuiescentState now;
@@ -199,7 +447,7 @@ diff -u -r a/runner/src/snes/interp_bridge.c b/runner/src/snes/interp_bridge.c
                  QuiescentState *old=&qring[qi];
                  if (old->step && steps-old->step<=256 &&
                      old->pc==now.pc && old->a==now.a && old->x==now.x &&
-@@ -1973,7 +2067,7 @@
+@@ -1973,7 +2067,7 @@ static int _interp_run_core(CpuState *cpu, uint32_t entry_pc24,
              }
              qring[steps & 63]=now;
          }
@@ -208,7 +456,7 @@ diff -u -r a/runner/src/snes/interp_bridge.c b/runner/src/snes/interp_bridge.c
              const uint32_t key = pc_before & 0x7FFFFFu;
              bool redirected = false;
              for (int hi = 0; hi < s_pre_opcode_hook_count; hi++) {
-@@ -1981,6 +2075,7 @@
+@@ -1981,6 +2075,7 @@ static int _interp_run_core(CpuState *cpu, uint32_t entry_pc24,
                      sync_interp_to_cpu(&in, cpu);
                      s_pre_opcode_redirect_valid = 0;
                      s_pre_opcode_hooks[hi].hook(cpu, pc_before);
@@ -216,7 +464,7 @@ diff -u -r a/runner/src/snes/interp_bridge.c b/runner/src/snes/interp_bridge.c
                      sync_cpu_to_interp(cpu, &in);
                      if (s_pre_opcode_redirect_valid) {
                          in.k = (uint8_t)((s_pre_opcode_redirect_pc24 >> 16) & 0xFF);
-@@ -2441,6 +2536,10 @@
+@@ -2441,6 +2536,10 @@ static int _interp_run_core(CpuState *cpu, uint32_t entry_pc24,
          if (g_interp_bridge_pc_hook)
              g_interp_bridge_pc_hook(pc_before & 0xFFFFFFu,
                                      in.mf ? 1 : 0, in.xf ? 1 : 0);
@@ -227,7 +475,7 @@ diff -u -r a/runner/src/snes/interp_bridge.c b/runner/src/snes/interp_bridge.c
          int _cyc = interp816_runOpcode(&in);   /* executes the opcode; pushes/pops frames */
          if (s_interp_pctrace && steps < 4)
              fprintf(stderr, "[pctrace] step=%ld post-runOpcode cyc=%d pc=%02X:%04X\n",
-@@ -2473,6 +2572,10 @@
+@@ -2473,6 +2572,10 @@ static int _interp_run_core(CpuState *cpu, uint32_t entry_pc24,
                                 ? (unsigned)_cyc - s_interp_bus_cycles : 0;
              uint64_t _master = s_interp_bus_master + (uint64_t)_internal * 6u;
              g_interp_bridge_steps++;
@@ -238,7 +486,7 @@ diff -u -r a/runner/src/snes/interp_bridge.c b/runner/src/snes/interp_bridge.c
              cpu->cycles        += (uint64_t)_cyc;
              cpu->master_cycles += _master;
              /* DRAM refresh tax — shared watermark with the AOT tier's
-@@ -2570,6 +2673,11 @@
+@@ -2570,6 +2673,11 @@ static int _interp_run_core(CpuState *cpu, uint32_t entry_pc24,
           * P/PC/PB here; host control flow deliberately discards guest PC/PB.
           * Do not continue interpreting at the placeholder return address. */
          if (stop_on_rti && op == 0x40) {
@@ -250,10 +498,11 @@ diff -u -r a/runner/src/snes/interp_bridge.c b/runner/src/snes/interp_bridge.c
              sync_interp_to_cpu(&in, cpu);
              bridge_apu_flush(cpu);
              return 1;
-diff -u -r a/runner/src/snes/interp_bridge.h b/runner/src/snes/interp_bridge.h
+diff --git a/runner/src/snes/interp_bridge.h b/runner/src/snes/interp_bridge.h
+index e01e3ba..8fa192e 100644
 --- a/runner/src/snes/interp_bridge.h
 +++ b/runner/src/snes/interp_bridge.h
-@@ -141,6 +141,13 @@
+@@ -141,6 +141,13 @@ static inline bool interp_bridge_use_absolute_apu_timeline(
   * Up to 192 registrations may be armed (LoROM FastROM bit7 is masked). Calling with a
   * non-NULL hook adds/replaces that PC; hook=NULL clears all slots. */
  typedef void (*InterpPreOpcodeHook)(CpuState *cpu, uint32_t pc24);
@@ -267,10 +516,11 @@ diff -u -r a/runner/src/snes/interp_bridge.h b/runner/src/snes/interp_bridge.h
  void interp_bridge_set_pre_opcode_hook(uint32_t pc24,
                                         InterpPreOpcodeHook hook);
  /* Compose without replacing an existing owner's callback. Duplicate pairs are
-diff -u -r a/runner/src/snes/ppu.c b/runner/src/snes/ppu.c
+diff --git a/runner/src/snes/ppu.c b/runner/src/snes/ppu.c
+index 25dcfe0..9d0a500 100644
 --- a/runner/src/snes/ppu.c
 +++ b/runner/src/snes/ppu.c
-@@ -860,6 +860,30 @@
+@@ -860,6 +860,30 @@ typedef struct PpuWindows {
    uint8 bits;
  } PpuWindows;
  
@@ -301,7 +551,7 @@ diff -u -r a/runner/src/snes/ppu.c b/runner/src/snes/ppu.c
  // Per-layer widescreen side margin. BG3 (layer 2) carries the HUD and is
  // clamped to the authentic 256-wide region so a BG3 status bar never tiles into
  // the margins -- EXCEPT on scanlines >= wsBg3WidenY, where the game renders
-@@ -870,6 +894,7 @@
+@@ -870,6 +894,7 @@ static void PpuWindows_Clear(PpuWindows *win, Ppu *ppu, uint layer, int y) {
                                                  ppu->extraRightCur);
    win->nr = 1;
    win->bits = 0;
@@ -309,7 +559,7 @@ diff -u -r a/runner/src/snes/ppu.c b/runner/src/snes/ppu.c
  }
  
  static void PpuWindows_CalcWithExtra(PpuWindows *win, Ppu *ppu, uint layer,
-@@ -968,6 +993,7 @@
+@@ -968,6 +993,7 @@ static void PpuWindows_CalcWithExtra(PpuWindows *win, Ppu *ppu, uint layer,
  static void PpuWindows_Calc(PpuWindows *win, Ppu *ppu, uint layer, int y) {
    PpuWindows_CalcWithExtra(win, ppu, layer, y,
                             ppu->extraLeftCur, ppu->extraRightCur);
@@ -317,7 +567,79 @@ diff -u -r a/runner/src/snes/ppu.c b/runner/src/snes/ppu.c
  }
  
  static void PpuWindowsSplit(PpuWindows *win, int16 *bias, int xpos) {
-@@ -2368,6 +2394,9 @@
+@@ -2025,8 +2051,21 @@ static void PpuDrawBackground_2bpp_mosaic(Ppu *ppu, PpuPixelPrioBufs *dstbuf, in
+ 
+ 
+ // Assumes it's drawn on an empty backdrop
+-static void PpuDrawBackground_mode7(Ppu *ppu, PpuPixelPrioBufs *dstbuf, uint y, bool sub, PpuZbufType z) {
+-  int layer = 0;
++static uint8 PpuM7Pixel(const Ppu *ppu, uint32 xpos, uint32 ypos) {
++  uint32 outside_value = PPU_m7largeField(ppu) ? 0x3ffff : 0xffffffff;
++  int tile = 0;
++  if ((uint32)(xpos | ypos) <= outside_value)
++    tile = PpuRenderVram(ppu)[(ypos >> 11 & 0x7f) * 128 + (xpos >> 11 & 0x7f)] & 0xff;
++  else if (!PPU_m7charFill(ppu))
++    return 0;
++  return PpuRenderVram(ppu)[tile * 64 + (ypos >> 8 & 7) * 8 + (xpos >> 8 & 7)] >> 8;
++}
++
++/* layer 0: BG1 (8-bit pixels, z). layer 1: EXTBG BG2 (SETINI bit 6), the
++ * same plane read as 7-bit pixels whose bit 7 is the priority: z for 0,
++ * zhi for 1 (BG2 lo sits behind BG1, BG2 hi between OBJ 1 and OBJ 2). */
++static void PpuDrawBackground_mode7(Ppu *ppu, PpuPixelPrioBufs *dstbuf, uint y, bool sub, int layer, PpuZbufType z, PpuZbufType zhi) {
++  const uint8 pmask = layer ? 0x7f : 0xff;
+   if (!IS_SCREEN_ENABLED(ppu, sub, layer))
+     return;  // layer is completely hidden
+   PpuWindows win;
+@@ -2041,7 +2080,7 @@ static void PpuDrawBackground_mode7(Ppu *ppu, PpuPixelPrioBufs *dstbuf, uint y,
+   int clippedV = vScroll - yCenter;
+   clippedH = (clippedH & 0x2000) ? (clippedH | ~1023) : (clippedH & 1023);
+   clippedV = (clippedV & 0x2000) ? (clippedV | ~1023) : (clippedV & 1023);
+-  uint8 mosaic_enabled = PPU_mosaicEnabled(ppu, 0);
++  uint8 mosaic_enabled = PPU_mosaicEnabled(ppu, layer);
+   if (mosaic_enabled)
+     y = ppu->mosaicModulo[y];
+   uint32 ry = PPU_m7yFlip(ppu) ? 255 - y : y;
+@@ -2074,9 +2113,10 @@ static void PpuDrawBackground_mode7(Ppu *ppu, PpuPixelPrioBufs *dstbuf, uint y,
+           tile = PpuRenderVram(ppu)[(ypos >> 11 & 0x7f) * 128 + (xpos >> 11 & 0x7f)] & 0xff;
+         }
+         uint8 pixel = PpuRenderVram(ppu)[tile * 64 + (ypos >> 8 & 7) * 8 + (xpos >> 8 & 7)] >> 8;
+-        if (pixel) {
++        if (pixel & pmask) {
++          PpuZbufType pz = (layer && (pixel & 0x80)) ? zhi : z;
+           int i = 0;
+-          do dstz[i] = pixel + z; while (++i != w);
++          do dstz[i] = (pixel & pmask) + pz; while (++i != w);
+         }
+       } while (xpos += dx * w, ypos += dy * w, dstz += w, w = PPU_mosaicSize(ppu), dstz_end - dstz != 0);
+     } else {
+@@ -2089,8 +2129,8 @@ static void PpuDrawBackground_mode7(Ppu *ppu, PpuPixelPrioBufs *dstbuf, uint y,
+           tile = PpuRenderVram(ppu)[(ypos >> 11 & 0x7f) * 128 + (xpos >> 11 & 0x7f)] & 0xff;
+         }
+         uint8 pixel = PpuRenderVram(ppu)[tile * 64 + (ypos >> 8 & 7) * 8 + (xpos >> 8 & 7)] >> 8;
+-        if (pixel)
+-          dstz[0] = pixel + z;
++        if (pixel & pmask)
++          dstz[0] = (pixel & pmask) + ((layer && (pixel & 0x80)) ? zhi : z);
+       } while (xpos += dx, ypos += dy, ++dstz != dstz_end);
+     }
+   }
+@@ -2333,8 +2373,13 @@ static void PpuDrawBackgrounds(Ppu *ppu, int y, bool sub) {
+   } else {
+     // mode 7
+     PpuPixelPrioBufs *layerbuf = PpuBeginBackgroundOverlay(ppu, y, sub, 0);
+-    PpuDrawBackground_mode7(ppu, layerbuf, y, sub, 0x5000);
++    PpuDrawBackground_mode7(ppu, layerbuf, y, sub, 0, 0x5000, 0x5000);
+     PpuFinishBackgroundOverlay(ppu, y, sub, 0, layerbuf);
++    if (PPU_m7extBg(ppu)) {
++      layerbuf = PpuBeginBackgroundOverlay(ppu, y, sub, 1);
++      PpuDrawBackground_mode7(ppu, layerbuf, y, sub, 1, 0x4000, 0x9000);
++      PpuFinishBackgroundOverlay(ppu, y, sub, 1, layerbuf);
++    }
+     if (ppu->lineHasSprites)
+       PpuDrawSprites(ppu, y, sub, false);
+   }
+@@ -2349,6 +2394,9 @@ static NOINLINE void PpuDrawWholeLine(Ppu *ppu, uint y) {
      return;
    }
  
@@ -327,7 +649,7 @@ diff -u -r a/runner/src/snes/ppu.c b/runner/src/snes/ppu.c
    // Default background is backdrop
    ClearBackdrop(ppu, &ppu->bgBuffers[0]);
  
-@@ -2440,6 +2469,7 @@
+@@ -2421,6 +2469,7 @@ static NOINLINE void PpuDrawWholeLine(Ppu *ppu, uint y) {
    uint32 *dst = (uint32*)&ppu->renderBuffer[(y - 1) * ppu->renderPitch], *dst_org = dst;
  
    dst += compose_full_budget ? 0 : (ppu->extraLeftRight - ppu->extraLeftCur);
@@ -335,7 +657,7 @@ diff -u -r a/runner/src/snes/ppu.c b/runner/src/snes/ppu.c
  
    uint32 hud_world_left = kPpuExtraLeftRight - ppu->extraLeftCur;
    uint32 hud_world_right = kPpuExtraLeftRight + 256 + ppu->extraRightCur;
-@@ -3224,6 +3254,73 @@
+@@ -3205,6 +3254,73 @@ static int raster_reg_journaled(uint16_t reg) {
    }
  }
  
@@ -409,7 +731,7 @@ diff -u -r a/runner/src/snes/ppu.c b/runner/src/snes/ppu.c
  static void raster_snapshot(PpuRasterField *f, const Ppu *ppu) {
    memcpy(f->regs, &ppu->inidisp, PPU_SAVESTATE_REGS_SIZE);
    f->scrollPrev = ppu->scrollPrev;
-@@ -3237,11 +3334,13 @@
+@@ -3218,11 +3334,13 @@ static void raster_snapshot(PpuRasterField *f, const Ppu *ppu) {
  void ppu_rasterBegin(Ppu *ppu) {
    /* A host that renders has finished with the previous field's replay. */
    s_raster_rendering = 0;
@@ -423,7 +745,7 @@ diff -u -r a/runner/src/snes/ppu.c b/runner/src/snes/ppu.c
    raster_snapshot(&s_field[0], ppu);
  }
  
-@@ -3250,7 +3349,10 @@
+@@ -3231,7 +3349,10 @@ void ppu_rasterFieldBoundary(void) {
    if (!s_raster_armed || !ppu)
      return;
    s_raster_rendering = 0;
@@ -434,7 +756,7 @@ diff -u -r a/runner/src/snes/ppu.c b/runner/src/snes/ppu.c
    s_raster_have_completed = 1;
    raster_snapshot(&s_field[s_raster_cur], ppu);
  }
-@@ -3261,6 +3363,10 @@
+@@ -3242,6 +3363,10 @@ void ppu_rasterReset(void) {
    s_raster_rendering = 0;
    s_raster_render = NULL;
    s_raster_hdmaen_pending = 0;
@@ -445,7 +767,7 @@ diff -u -r a/runner/src/snes/ppu.c b/runner/src/snes/ppu.c
  }
  
  void ppu_rasterRecord(uint16_t reg, uint16_t line, uint8_t val) {
-@@ -3306,6 +3412,8 @@
+@@ -3287,6 +3412,8 @@ void ppu_rasterRenderBegin(Ppu *ppu) {
    ppu->scrollPrev = f->scrollPrev;
    ppu->scrollPrev2 = f->scrollPrev2;
    ppu->m7prev = f->m7prev;
@@ -454,7 +776,7 @@ diff -u -r a/runner/src/snes/ppu.c b/runner/src/snes/ppu.c
    s_raster_render = f;
    s_raster_next = 0;
    s_raster_hdmaen_pending = 0;
-@@ -3324,6 +3432,7 @@
+@@ -3305,6 +3432,7 @@ void ppu_rasterApplyLine(Ppu *ppu, int line) {
    uint16_t limit;
    if (!s_raster_armed || !f || line < 0) return;
    limit = raster_key((uint16_t)line);
@@ -462,7 +784,7 @@ diff -u -r a/runner/src/snes/ppu.c b/runner/src/snes/ppu.c
    /* Entries are in beam order within a field, so a moving cursor is enough.
     * A write at line L lands mid-line on hardware; whole-line granularity
     * applies it from the line the host names on. Replaying through ppu_write
-@@ -3355,6 +3464,7 @@
+@@ -3336,6 +3464,7 @@ void ppu_rasterRenderEnd(Ppu *ppu) {
    int i;
    if (!s_raster_armed || !s_raster_rendering) return;
    s_raster_rendering = 0;
@@ -470,7 +792,7 @@ diff -u -r a/runner/src/snes/ppu.c b/runner/src/snes/ppu.c
    if (s_raster_have_completed) {
      f = &s_field[s_raster_cur];
      for (i = 0; i < f->count; i++)
-@@ -3539,7 +3649,9 @@
+@@ -3520,7 +3649,9 @@ void ppu_write(Ppu* ppu, uint8_t adr, uint8_t val) {
      case 0x18: {
        // TODO: vram access during rendering (also cgram and oam)
        uint16_t vramAdr = ppu_getVramRemap(ppu);
@@ -481,7 +803,7 @@ diff -u -r a/runner/src/snes/ppu.c b/runner/src/snes/ppu.c
        ppu->vramWriteCount++;
        // $2118 == low byte of word; byte_addr = word << 1.
        debug_server_on_vram_write(((uint32_t)(vramAdr & 0x7fff) << 1), val);
-@@ -3555,7 +3667,9 @@
+@@ -3536,7 +3667,9 @@ void ppu_write(Ppu* ppu, uint8_t adr, uint8_t val) {
      }
      case 0x19: {
        uint16_t vramAdr = ppu_getVramRemap(ppu);
@@ -492,10 +814,11 @@ diff -u -r a/runner/src/snes/ppu.c b/runner/src/snes/ppu.c
        ppu->vramWriteCount++;
        // $2119 == high byte of word; byte_addr = (word << 1) + 1.
        debug_server_on_vram_write(((uint32_t)(vramAdr & 0x7fff) << 1) + 1, val);
-diff -u -r a/runner/src/snes/ppu.h b/runner/src/snes/ppu.h
+diff --git a/runner/src/snes/ppu.h b/runner/src/snes/ppu.h
+index 7e092bb..7506eaf 100644
 --- a/runner/src/snes/ppu.h
 +++ b/runner/src/snes/ppu.h
-@@ -607,6 +607,11 @@
+@@ -607,6 +607,11 @@ void ppu_rasterRenderEnd(Ppu *ppu);
  int  ppu_rasterTakeHdmaen(uint8_t *out);
  void ppu_rasterRecord(uint16_t reg, uint16_t line, uint8_t val);
  void ppu_rasterApplyLine(Ppu *ppu, int line);
@@ -507,3 +830,38 @@ diff -u -r a/runner/src/snes/ppu.h b/runner/src/snes/ppu.h
  /* Called by the beam walk when it reaches V=225. */
  void ppu_rasterFieldBoundary(void);
  /* Disarm, for a machine rebuild (session reset). */
+diff --git a/tools/ci/bundle_runtime_libs.sh b/tools/ci/bundle_runtime_libs.sh
+index 2f8c6fc..99726ca 100755
+--- a/tools/ci/bundle_runtime_libs.sh
++++ b/tools/ci/bundle_runtime_libs.sh
+@@ -155,7 +155,7 @@ PYEOF
+   # recomp-ui's Win32 emoji/font path imports DirectWrite, Direct2D and WIC, and
+   # none of the three was listed. When a new import shows up here, ask whether
+   # Windows ships it before reaching for a copy of it.
+-  SYSTEM_RE='^(KERNEL32|KERNELBASE|USER32|GDI32|GDIPLUS|ADVAPI32|SHELL32|SHCORE|OLE32|OLEAUT32|WS2_32|WINMM|IMM32|SETUPAPI|VERSION|OPENGL32|GLU32|D2D1|DWRITE|DCOMP|DXGI|D3D[0-9]*|D3DCOMPILER_[0-9]*|WINDOWSCODECS|PROPSYS|COMCTL32|COMDLG32|RPCRT4|SHLWAPI|CRYPT32|BCRYPT|NCRYPT|IPHLPAPI|NSI|DNSAPI|MSVCRT|UCRTBASE|VCRUNTIME[0-9]*|MSVCP[0-9]*|DBGHELP|DWMAPI|UXTHEME|POWRPROF|CFGMGR32|HID|WINTRUST|MSIMG32|AVRT|MF[A-Z]*|AUDIOSES|DINPUT8|XINPUT[0-9_]*|USERENV|API-MS-.*|EXT-MS-.*)\.DLL$'
++  SYSTEM_RE='^(KERNEL32|KERNELBASE|USER32|GDI32|GDIPLUS|ADVAPI32|SHELL32|SHCORE|OLE32|OLEAUT32|WS2_32|WINMM|IMM32|SETUPAPI|VERSION|OPENGL32|GLU32|D2D1|DWRITE|DCOMP|DXGI|D3D[0-9]*|D3DCOMPILER_[0-9]*|WINDOWSCODECS|PROPSYS|COMCTL32|COMDLG32|RPCRT4|SHLWAPI|CRYPT32|BCRYPT|NCRYPT|IPHLPAPI|NSI|DNSAPI|MSVCRT|UCRTBASE|VCRUNTIME[0-9_]*|MSVCP[0-9_]**|MSVCP[0-9]*|DBGHELP|DWMAPI|UXTHEME|POWRPROF|CFGMGR32|HID|WINTRUST|MSIMG32|AVRT|MF[A-Z]*|AUDIOSES|DINPUT8|XINPUT[0-9_]*|USERENV|API-MS-.*|EXT-MS-.*)\.DLL$'
+ 
+   # Walk transitively: SDL3.dll itself pulls in the MinGW runtime DLLs, and a
+   # zip carrying SDL3.dll without them is the same broken zip one level down.
+diff --git a/tools/ci/stage_setup_host.sh b/tools/ci/stage_setup_host.sh
+index d43bf7e..2ecb898 100755
+--- a/tools/ci/stage_setup_host.sh
++++ b/tools/ci/stage_setup_host.sh
+@@ -158,6 +158,17 @@ git -C "${ROOT}" ls-files -z --recurse-submodules \
+   | { while IFS= read -r -d '' f; do [[ -e "${ROOT}/${f}" ]] && printf '%s\0' "${f}"; done; } \
+   | tar -C "${ROOT}" --null -T - -cf - \
+   | tar -xf - -C "${STAGE}"
++
++# Required Windows resource files for rebuilding the setup host.
++for resource in icon.rc icon.ico; do
++  if [[ -f "${ROOT}/${resource}" ]]; then
++    cp -a "${ROOT}/${resource}" "${STAGE}/${resource}"
++  else
++    echo "error: required resource ${ROOT}/${resource} is missing" >&2
++    exit 1
++  fi
++done
++
+ # Where things came from, for whoever debugs a player's rebuild.
+ {
+   echo "game=$(git -C "${ROOT}" rev-parse HEAD)"
