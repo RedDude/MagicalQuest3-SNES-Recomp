@@ -73,6 +73,8 @@ enum {
     HUD_H = 48, W = 256, H = 224,
     M_MAX = 48, WMAX = W + 2 * M_MAX,   /* 16:9 is 46 a side */
     OPEN_MORE = 24, OPEN_Y = 120, CLOSE_Y = 80,
+    CROSSED = 32,               /* players this far past each other change halves */
+    LIM_KEEP = 0x97,            /* a script has set the limits; else they are those of the camera's page */
     LEFT_OUT = 8, BRING_BLINK = 90,     /* a player this far outside a shut room is brought in, and blinks */
     OPEN_FAR = 218, CLOSE_FAR = 206,    /* between the players: the game stops them at 225 */
     LIM_STEP = 4,
@@ -318,6 +320,11 @@ static int player_ok(uint32_t p) { return g_ram[p] != 0; }
 /* Left edge of the half picture centred on player p, inside the room. */
 static int half_x(uint32_t p) { return clampi(rd16(p + 5) - half() / 2, rd16(BMINX), rd16(BMAXX) + W - half()); }
 static int want_y(uint32_t p) { return clampi(rd16(p + 8) - 0x80, rd16(BMINY), rd16(BMAXY)); }
+/* The limits belong to the page a camera is on ($80:FABF), so in a room with
+ * corners or steps the two cameras have different ones: each player's place
+ * from those of their own camera. m = the RAM after that camera's run. */
+static int half_x_in(const uint8_t *m, uint32_t p) { return clampi(rd16(p + 5) - half() / 2, b16(m + BMINX), b16(m + BMAXX) + W - half()); }
+static int want_y_in(const uint8_t *m, uint32_t p) { return clampi(rd16(p + 8) - 0x80, b16(m + BMINY), b16(m + BMAXY)); }
 
 /* Left edges in the room of the left and the right half, for the cameras c and
  * the players at x. Each is centred on its player as far as its camera's
@@ -364,6 +371,13 @@ static int outside(uint32_t p)
     int x = rd16(p + 5) - rd16(BMINX);
     return x < -LEFT_OUT || x > W + LEFT_OUT;
 }
+/* A script set limits player p is not in: one camera started it (room 9, the
+ * way up that scrolls by itself) and it takes the other one along. */
+static int cut_off(uint32_t p)
+{
+    int x = rd16(p + 5);
+    return x < rd16(BMINX) - LEFT_OUT || x > rd16(BMAXX) + W + LEFT_OUT;
+}
 /* Player p was left behind by the split: put them with the other one. */
 static void bring(uint32_t p)
 {
@@ -403,8 +417,8 @@ static void on_camera(CpuState *c, uint32_t pc)
     }
     if (g_ram[0xB9] || g_ram[0xBB]) return;
     if (S.open) s_was_open = 1;
-    if (s_was_open && can && locked_x()) {
-        int o1 = outside(P1), o2 = outside(P2), was = rd16(CAMX), wasy = rd16(CAMY);
+    if (s_was_open && can && (locked_x() || g_ram[LIM_KEEP])) {
+        int o1 = cut_off(P1), o2 = cut_off(P2), was = rd16(CAMX), wasy = rd16(CAMY);
         if (o1 && !o2) {
             if (S.open) { sel(1); memcpy(g_ram + SPAWN, S.spawn2, SPAWN_LEN); S.sel = 0; was = rd16(CAMX); wasy = rd16(CAMY); }
             bring(P1);
@@ -440,6 +454,11 @@ static void on_camera(CpuState *c, uint32_t pc)
         }
     }
     if (!S.open) return;
+    int past = S.right_is_p2 ? rd16(P1 + 5) - rd16(P2 + 5) : rd16(P2 + 5) - rd16(P1 + 5);
+    if (past >= CROSSED) {      /* they passed each other at different heights */
+        S.right_is_p2 = !S.right_is_p2;
+        if (s_dbg) fprintf(stderr, "split: f=%u halves changed\n", snes_frame_counter);
+    }
     s_mode = (uint8_t)mode;
     memcpy(s_raster0, g_ram + RASTER, RASTER_LEN);
     g_ram[CAMMODE] = 2;
@@ -453,8 +472,9 @@ static void on_camera_step(CpuState *c, uint32_t pc)
     (void)c; (void)pc;
     if (s_phase != 2) return;
     uint32_t l = S.right_is_p2 ? P1 : P2, r = S.right_is_p2 ? P2 : P1;
-    s_near = half_x(r) - half_x(l) <= half() && abs(rd16(P2 + 5) - rd16(P1 + 5)) <= CLOSE_FAR
-        && abs(want_y(P2) - want_y(P1)) <= CLOSE_Y;
+    const uint8_t *ml = l == P1 ? s_snap : g_ram, *mr = r == P1 ? s_snap : g_ram;      /* s_snap: camera 1's run */
+    s_near = half_x_in(mr, r) - half_x_in(ml, l) <= half() && abs(rd16(P2 + 5) - rd16(P1 + 5)) <= CLOSE_FAR
+        && abs(want_y_in(g_ram, P2) - want_y_in(s_snap, P1)) <= CLOSE_Y;
     int old = rd16(0x1DD2);
     if (s_near) wr16(CAMY, clampi(b16(s_snap + CAMY), old - 3, old + 3));
 }

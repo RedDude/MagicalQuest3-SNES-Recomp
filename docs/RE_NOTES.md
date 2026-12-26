@@ -87,6 +87,12 @@ The file's head comment explains it. Lessons:
 - A boss script waits for $71 to pass a place, then makes $1DD8 = $1DDA (all bosses; e.g. $8B:EFC4). It takes both
   players to be there. The split closes then, and a player left outside is put with the other one (`locked`, `bring`).
   Rooms that set $BB first pull the player in themselves.
+- The camera limits $1DD4-$1DDA belong to the page the camera is on: $80:FABF reads them each frame through $7E:28C0
+  and $7E:2B00, unless a script holds its own ($97 = 1). Rooms with more than one zone: 2, 3, 5, 7, 10, 14, 17, 19, 21, 27.
+  Never test one player with the other camera's limits: in room 14 the halves tried to join and camera 2 shook.
+- A script may set limits that are not one picture ($97 = 1; room 9, $8C:B0FF: X 832-1024, then up by itself). The
+  player outside them is brought along (`cut_off`), as in a boss room.
+- Players can pass each other at different heights with the split open; the halves then change sides (`CROSSED`).
 
 ## Widescreen (src/split.c)
 - The emulated picture stays 256 wide. The two sides are drawn by us from the level map, and the sprite build runs again
